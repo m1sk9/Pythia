@@ -6,7 +6,7 @@
 
 use crate::{
     command,
-    context::addresses_bot,
+    context::{addresses_bot, asks_bot},
     orchestrator::{self, AppState, Venue},
 };
 use std::sync::{Arc, OnceLock};
@@ -112,7 +112,7 @@ fn replies_to_someone_else(message: &Message, bot_id: Id<UserMarker>) -> bool {
 
 /// Decides how to respond to a candidate message posted in `channel`.
 /// `registry` is the conversation registry's entry for the channel.
-/// In a plain channel, only messages addressed to the bot are answered.
+/// In a plain channel, only messages that ask the bot something are answered.
 /// In a thread, a reply to someone other than the bot is ignored unless it
 /// starts with a mention of the bot.
 pub fn decide(
@@ -121,15 +121,17 @@ pub fn decide(
     channel: &ChannelInfo,
     registry: Option<bool>,
 ) -> Trigger {
-    let addressed = addresses_bot(message, bot_id);
     if !channel.kind.is_thread() {
-        return if addressed {
+        // A message with nothing to answer would otherwise get an answer to an
+        // older question that is still open in the history.
+        return if asks_bot(message, bot_id) {
             Trigger::Continue { register: false }
         } else {
             Trigger::Ignore
         };
     }
 
+    let addressed = addresses_bot(message, bot_id);
     if channel.locked || (!addressed && replies_to_someone_else(message, bot_id)) {
         Trigger::Ignore
     } else if channel.owner_id == Some(bot_id) || registry == Some(true) {
@@ -508,6 +510,28 @@ mod tests {
                 Trigger::Continue { register: true }
             );
         }
+    }
+
+    #[test]
+    fn message_without_anything_to_answer_is_ignored_in_a_plain_channel() {
+        let text = channel(ChannelType::GuildText);
+
+        for empty in [message("", true), reply("", false, BOT)] {
+            assert_eq!(decide(&empty, bot(), &text, None), Trigger::Ignore);
+        }
+    }
+
+    #[test]
+    fn bare_mention_joins_a_thread() {
+        assert_eq!(
+            decide(
+                &message("", true),
+                bot(),
+                &channel(ChannelType::PublicThread),
+                None
+            ),
+            Trigger::Continue { register: true }
+        );
     }
 
     #[test]

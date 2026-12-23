@@ -111,6 +111,12 @@ pub fn addresses_bot(message: &Message, bot_id: Id<UserMarker>) -> bool {
                 .is_some_and(|target| target.author.id == bot_id))
 }
 
+/// Whether the message addresses the bot and has something to answer: a bare
+/// mention, or a reply with only a sticker, has not.
+pub fn asks_bot(message: &Message, bot_id: Id<UserMarker>) -> bool {
+    addresses_bot(message, bot_id) && is_user_entry(message, bot_id)
+}
+
 /// Whether a thread's starter message is one of the bot's own posts, so that
 /// the parent channel holds the conversation that led to the thread.
 pub fn is_split_off(starter: &Message, bot_id: Id<UserMarker>) -> bool {
@@ -131,7 +137,7 @@ pub fn addressed_history(
     // unrelated older message would be answered in its place.
     let target = history_newest_first
         .iter()
-        .position(|message| addresses_bot(message, bot_id) && is_user_entry(message, bot_id))?;
+        .position(|message| asks_bot(message, bot_id))?;
     let (newer, addressed) = history_newest_first.split_at(target);
     let answered = newer.iter().any(|message| {
         message.author.id == bot_id
@@ -808,6 +814,16 @@ mod tests {
             addressed_ids(&[mentioning_bot(2, "<@1000>"), message(1, BOB, "hi")]),
             None
         );
+    }
+
+    #[test]
+    fn bare_mention_after_a_question_does_not_hide_the_question() {
+        let history = [
+            mentioning_bot(2, "<@1000>"),
+            mentioning_bot(1, "<@1000> question"),
+        ];
+
+        assert_eq!(addressed_ids(&history), Some(vec![1]));
     }
 
     #[test]
