@@ -24,17 +24,14 @@ use twilight_model::{
         message::{MessageFlags, MessageType},
     },
     guild::Permissions,
-    http::interaction::{InteractionResponse, InteractionResponseType},
+    http::interaction::{InteractionResponse, InteractionResponseData, InteractionResponseType},
     id::{
         Id,
         marker::{ApplicationMarker, ChannelMarker, MessageMarker, UserMarker},
     },
     util::Timestamp,
 };
-use twilight_util::builder::{
-    InteractionResponseDataBuilder,
-    command::{CommandBuilder, StringBuilder},
-};
+use twilight_util::builder::command::{CommandBuilder, StringBuilder};
 
 const THREAD_COMMAND: &str = "thread";
 const PROMPT_OPTION: &str = "prompt";
@@ -302,11 +299,10 @@ pub async fn handle(state: Arc<AppState>, bot_id: Id<UserMarker>, interaction: I
     // Discord drops the interaction after 3 s, which the requests below may exceed.
     let deferred = InteractionResponse {
         kind: InteractionResponseType::DeferredChannelMessageWithSource,
-        data: Some(
-            InteractionResponseDataBuilder::new()
-                .flags(MessageFlags::EPHEMERAL)
-                .build(),
-        ),
+        data: Some(InteractionResponseData {
+            flags: Some(MessageFlags::EPHEMERAL),
+            ..Default::default()
+        }),
     };
     if let Err(error) = client
         .create_response(interaction.id, &interaction.token, &deferred)
@@ -415,8 +411,9 @@ async fn ask_in_thread(
     };
     state.registry.set(thread, true);
 
-    if let Err(error) = reply::post_prompt(&state.http, thread, asker, prompt).await {
-        tracing::warn!(error = format!("{error:#}"), thread_id = %thread, "failed to post the prompt");
+    let embed = reply::prompt_embed(asker, prompt);
+    if let Err(error) = reply::post_embed(&state.http, thread, None, embed).await {
+        tracing::warn!(%error, thread_id = %thread, "failed to post the prompt");
         return Outcome::PromptNotPosted(thread);
     }
     let venue = Venue::Thread {
@@ -471,6 +468,7 @@ mod tests {
             "version": 1,
             "guild_id": GUILD.to_string(),
             "authorizing_integration_owners": {},
+            "attachment_size_limit": 10485760,
             "entitlements": [],
             "member": {
                 "user": {"id": ALICE.to_string(), "username": "alice", "discriminator": "0",

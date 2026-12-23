@@ -3,6 +3,7 @@
 //! Splitting and embed building are pure; only `post_*` touch the network.
 
 use crate::llm::{ChatResponse, Citation, Finish, LlmError, Usage};
+use twilight_http::request::channel::message::CreateMessage;
 use twilight_model::{
     channel::{
         Message,
@@ -384,7 +385,25 @@ pub async fn post_answer(
     Ok(())
 }
 
-/// Posts `embed`, replying to `reply_to` when given.
+fn embed_request<'a>(
+    http: &'a twilight_http::Client,
+    channel: Id<ChannelMarker>,
+    reply_to: Option<Id<MessageMarker>>,
+    embeds: &'a [Embed],
+    allowed_mentions: &'a AllowedMentions,
+) -> CreateMessage<'a> {
+    let request = http
+        .create_message(channel)
+        .embeds(embeds)
+        .allowed_mentions(Some(allowed_mentions));
+    match reply_to {
+        Some(reply_to) => request.reply(reply_to).fail_if_not_exists(false),
+        None => request,
+    }
+}
+
+/// Posts `embed`, replying to `reply_to` when given. Mentions in it never ping
+/// anyone.
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub async fn post_embed(
     http: &twilight_http::Client,
@@ -392,44 +411,21 @@ pub async fn post_embed(
     reply_to: Option<Id<MessageMarker>>,
     embed: Embed,
 ) -> Result<(), twilight_http::Error> {
-    let no_pings = AllowedMentions::default();
-    let embeds = [embed];
-    let request = http
-        .create_message(channel)
-        .embeds(&embeds)
-        .allowed_mentions(Some(&no_pings));
-    match reply_to {
-        Some(reply_to) => request.reply(reply_to).fail_if_not_exists(false).await?,
-        None => request.await?,
-    };
-    Ok(())
-}
-
-fn prompt_payload(asker: &str, prompt: &str) -> serde_json::Result<Vec<u8>> {
-    serde_json::to_vec(&serde_json::json!({
-        "embeds": [prompt_embed(asker, prompt)],
-        "allowed_mentions": AllowedMentions::default(),
-    }))
-}
-
-/// Posts a `/thread` prompt in its thread. Mentions in it never ping anyone.
-#[cfg_attr(coverage_nightly, coverage(off))]
-pub async fn post_prompt(
-    http: &twilight_http::Client,
-    thread: Id<ChannelMarker>,
-    asker: &str,
-    prompt: &str,
-) -> anyhow::Result<()> {
-    // Not `embeds()`: twilight 0.17 measures the total length of embeds in
-    // bytes and would reject Japanese prompts at half of Discord's limit.
-    let payload = prompt_payload(asker, prompt)?;
-    http.create_message(thread).payload_json(&payload).await?;
+    embed_request(
+        http,
+        channel,
+        reply_to,
+        &[embed],
+        &AllowedMentions::default(),
+    )
+    .await?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use twilight_http::request::TryIntoRequest;
 
     fn response(text: &str, finish: Finish) -> ChatResponse {
         ChatResponse {
@@ -459,13 +455,23 @@ mod tests {
         s.chars().count()
     }
 
-    #[test]
-    fn longest_prompt_is_posted_whole_and_pings_no_one() {
+    #[tokio::test]
+    async fn longest_prompt_is_posted_whole_and_pings_no_one() {
         let prompt = "あ".repeat(usize::from(MAX_PROMPT_CHARS));
-        let body: serde_json::Value =
-            serde_json::from_slice(&prompt_payload("alice", &prompt).unwrap()).unwrap();
+        let asker = "あ".repeat(32);
+        let http = twilight_http::Client::new(String::new());
+        let request = embed_request(
+            &http,
+            Id::new(1),
+            None,
+            &[prompt_embed(&asker, &prompt)],
+            &AllowedMentions::default(),
+        )
+        .try_into_request()
+        .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(request.body().unwrap()).unwrap();
 
-        assert_eq!(body["embeds"][0]["author"]["name"], "alice");
+        assert_eq!(body["embeds"][0]["author"]["name"], asker);
         assert_eq!(body["embeds"][0]["description"], prompt);
         assert_eq!(body["allowed_mentions"], serde_json::json!({"parse": []}));
         assert_eq!(body.get("content"), None);

@@ -59,7 +59,7 @@ pub fn missing_to_answer(
     in_thread: bool,
 ) -> Option<Permissions> {
     let kind = cache.channel(channel)?.kind;
-    // twilight 0.17 leaves the text permissions out for these, although they
+    // twilight 0.18 leaves the text permissions out for these, although they
     // have a text chat.
     if matches!(kind, ChannelType::GuildVoice | ChannelType::GuildStageVoice) {
         return None;
