@@ -68,6 +68,7 @@ enum Outcome {
     /// The thread was created, but the prompt could not be posted there.
     PromptNotPosted(Id<ChannelMarker>),
     InsideThread,
+    EmptyPrompt,
     NoAnswer,
     MissingPermission,
     Failed,
@@ -96,6 +97,10 @@ impl Outcome {
             ),
             Self::InsideThread => {
                 "This is already a thread. Use `/thread` in a channel.".to_string()
+            }
+            Self::EmptyPrompt => {
+                "The prompt is empty. Write a question, or leave `prompt` out to continue from the latest answer."
+                    .to_string()
             }
             Self::NoAnswer => {
                 "There is no recent answer from Pythia in this channel to start a thread from."
@@ -141,18 +146,51 @@ fn asker_name(interaction: &Interaction) -> &str {
     })
 }
 
-/// The prompt given to the command, without mentions of the bot; `None` when
-/// nothing is left to answer.
-fn prompt(command: &CommandData, bot_id: Id<UserMarker>) -> Option<String> {
-    let value = command
+/// What an accepted `/thread` should do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Request {
+    /// Start a thread from the newest answer.
+    SplitOff,
+    /// Start a new conversation with this prompt.
+    Ask(String),
+}
+
+/// What to do for the interaction, or the outcome that refuses it, as far as
+/// the interaction alone can tell.
+fn plan(
+    interaction: &Interaction,
+    command: &CommandData,
+    bot_id: Id<UserMarker>,
+) -> Result<Request, Outcome> {
+    if interaction
+        .channel
+        .as_ref()
+        .is_some_and(|channel| channel.kind.is_thread())
+    {
+        return Err(Outcome::InsideThread);
+    }
+    request(command, bot_id)
+}
+
+/// The request in the command's options. Mentions of the bot are removed from
+/// the prompt.
+fn request(command: &CommandData, bot_id: Id<UserMarker>) -> Result<Request, Outcome> {
+    let Some(value) = command
         .options
         .iter()
         .find_map(|option| match &option.value {
             CommandOptionValue::String(value) if option.name == PROMPT_OPTION => Some(value),
             _ => None,
-        })?;
+        })
+    else {
+        return Ok(Request::SplitOff);
+    };
     let prompt = strip_mentions(value, bot_id, &[], &HashMap::new());
-    (!prompt.is_empty()).then_some(prompt)
+    if prompt.is_empty() {
+        Err(Outcome::EmptyPrompt)
+    } else {
+        Ok(Request::Ask(prompt))
+    }
 }
 
 /// The kind of public thread that a channel of `parent` kind can hold.
@@ -226,13 +264,13 @@ pub async fn handle(state: Arc<AppState>, bot_id: Id<UserMarker>, interaction: I
     }
 
     let invoker = invoker_name(&interaction);
-    let outcome = if channel.kind.is_thread() {
-        Outcome::InsideThread
-    } else if let Some(prompt) = prompt(command, bot_id) {
-        let asker = asker_name(&interaction);
-        ask_in_thread(&state, bot_id, channel, invoker, asker, &prompt).await
-    } else {
-        split_off(&state, bot_id, channel, invoker).await
+    let outcome = match plan(&interaction, command, bot_id) {
+        Err(refused) => refused,
+        Ok(Request::SplitOff) => split_off(&state, bot_id, channel, invoker).await,
+        Ok(Request::Ask(prompt)) => {
+            let asker = asker_name(&interaction);
+            ask_in_thread(&state, bot_id, channel, invoker, asker, &prompt).await
+        }
     };
     if let Err(error) = client
         .update_response(&interaction.token)
@@ -433,27 +471,56 @@ mod tests {
         .unwrap()
     }
 
-    fn prompt_of(value: &str) -> Option<String> {
-        prompt(
-            &command_with(json!([{"name": "prompt", "type": 3, "value": value}])),
-            Id::new(BOT),
-        )
+    fn with_prompt(value: &str) -> CommandData {
+        command_with(json!([{"name": "prompt", "type": 3, "value": value}]))
+    }
+
+    fn request_of(command: &CommandData) -> Result<Request, Outcome> {
+        request(command, Id::new(BOT))
+    }
+
+    fn channel(kind: ChannelType) -> Channel {
+        serde_json::from_value(json!({"id": "20", "type": u8::from(kind)})).unwrap()
+    }
+
+    fn plan_in(kind: ChannelType, command: &CommandData) -> Result<Request, Outcome> {
+        let mut interaction = interaction(None, None);
+        interaction.channel = Some(channel(kind));
+        plan(&interaction, command, Id::new(BOT))
     }
 
     #[test]
-    fn prompt_is_read_from_the_option_without_mentions_of_the_bot() {
-        assert_eq!(prompt_of("question").as_deref(), Some("question"));
+    fn command_is_refused_inside_a_thread() {
+        for command in [command_with(json!([])), with_prompt("question")] {
+            assert_eq!(
+                plan_in(ChannelType::PublicThread, &command),
+                Err(Outcome::InsideThread)
+            );
+        }
         assert_eq!(
-            prompt_of("<@1000> ask <@2000>").as_deref(),
-            Some("ask <@2000>")
+            plan_in(ChannelType::GuildText, &command_with(json!([]))),
+            Ok(Request::SplitOff)
         );
     }
 
     #[test]
-    fn command_without_anything_to_answer_has_no_prompt() {
-        assert_eq!(prompt(&command_with(json!([])), Id::new(BOT)), None);
-        assert_eq!(prompt_of("  "), None);
-        assert_eq!(prompt_of("<@1000>"), None);
+    fn prompt_is_read_from_the_option_without_mentions_of_the_bot() {
+        assert_eq!(
+            request_of(&with_prompt("question")),
+            Ok(Request::Ask("question".to_string()))
+        );
+        assert_eq!(
+            request_of(&with_prompt("<@1000> ask <@2000>")),
+            Ok(Request::Ask("ask <@2000>".to_string()))
+        );
+    }
+
+    #[test]
+    fn prompt_without_anything_to_answer_is_refused() {
+        for empty in ["  ", "<@1000>"] {
+            assert_eq!(request_of(&with_prompt(empty)), Err(Outcome::EmptyPrompt));
+        }
+        assert_eq!(request_of(&command_with(json!([]))), Ok(Request::SplitOff));
     }
 
     #[test]
@@ -538,6 +605,7 @@ mod tests {
     #[test]
     fn failures_say_what_went_wrong() {
         assert!(Outcome::InsideThread.text().contains("already a thread"));
+        assert!(Outcome::EmptyPrompt.text().contains("prompt is empty"));
         assert!(Outcome::NoAnswer.text().contains("no recent answer"));
         assert!(
             Outcome::MissingPermission
