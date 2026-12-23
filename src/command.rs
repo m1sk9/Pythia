@@ -67,6 +67,7 @@ enum Outcome {
     AlreadyExists(Id<ChannelMarker>),
     /// The thread was created, but the prompt could not be posted there.
     PromptNotPosted(Id<ChannelMarker>),
+    GuildNotAllowed,
     InsideThread,
     EmptyPrompt,
     NoAnswer,
@@ -95,6 +96,7 @@ impl Outcome {
             Self::PromptNotPosted(thread) => format!(
                 "Created <#{thread}>, but could not post your prompt there. Check that Pythia can send messages in threads and embed links, and ask again in the thread."
             ),
+            Self::GuildNotAllowed => "Pythia is not enabled in this server.".to_string(),
             Self::InsideThread => {
                 "This is already a thread. Use `/thread` in a channel.".to_string()
             }
@@ -161,7 +163,15 @@ fn plan(
     interaction: &Interaction,
     command: &CommandData,
     bot_id: Id<UserMarker>,
+    allowed_guilds: &[u64],
 ) -> Result<Request, Outcome> {
+    // Commands stay registered in a guild after it leaves the allow list.
+    if !interaction
+        .guild_id
+        .is_some_and(|guild| allowed_guilds.contains(&guild.get()))
+    {
+        return Err(Outcome::GuildNotAllowed);
+    }
     if interaction
         .channel
         .as_ref()
@@ -234,11 +244,7 @@ pub async fn handle(state: Arc<AppState>, bot_id: Id<UserMarker>, interaction: I
     let Some(InteractionData::ApplicationCommand(command)) = &interaction.data else {
         return;
     };
-    // Commands stay registered in a guild after it leaves the allow list.
-    let allowed = interaction
-        .guild_id
-        .is_some_and(|guild| state.config.discord.allowed_guilds.contains(&guild.get()));
-    if command.name != THREAD_COMMAND || !allowed {
+    if command.name != THREAD_COMMAND {
         return;
     }
     let Some(channel) = &interaction.channel else {
@@ -264,7 +270,8 @@ pub async fn handle(state: Arc<AppState>, bot_id: Id<UserMarker>, interaction: I
     }
 
     let invoker = invoker_name(&interaction);
-    let outcome = match plan(&interaction, command, bot_id) {
+    let allowed_guilds = &state.config.discord.allowed_guilds;
+    let outcome = match plan(&interaction, command, bot_id, allowed_guilds) {
         Err(refused) => refused,
         Ok(Request::SplitOff) => split_off(&state, bot_id, channel, invoker).await,
         Ok(Request::Ask(prompt)) => {
@@ -374,6 +381,7 @@ mod tests {
 
     const BOT: u64 = 1000;
     const ALICE: u64 = 2000;
+    const GUILD: u64 = 3;
 
     fn message(id: u64, author_id: u64, content: &str) -> Message {
         serde_json::from_value(json!({
@@ -408,7 +416,7 @@ mod tests {
             "data": {"id": "4", "name": "thread", "type": 1},
             "token": "token",
             "version": 1,
-            "guild_id": "3",
+            "guild_id": GUILD.to_string(),
             "authorizing_integration_owners": {},
             "entitlements": [],
             "member": {
@@ -486,7 +494,24 @@ mod tests {
     fn plan_in(kind: ChannelType, command: &CommandData) -> Result<Request, Outcome> {
         let mut interaction = interaction(None, None);
         interaction.channel = Some(channel(kind));
-        plan(&interaction, command, Id::new(BOT))
+        plan(&interaction, command, Id::new(BOT), &[GUILD])
+    }
+
+    #[test]
+    fn command_is_refused_outside_allowed_guilds() {
+        let command = command_with(json!([]));
+        let elsewhere = interaction(None, None);
+        let mut direct = interaction(None, None);
+        direct.guild_id = None;
+
+        assert_eq!(
+            plan(&elsewhere, &command, Id::new(BOT), &[GUILD + 1]),
+            Err(Outcome::GuildNotAllowed)
+        );
+        assert_eq!(
+            plan(&direct, &command, Id::new(BOT), &[GUILD]),
+            Err(Outcome::GuildNotAllowed)
+        );
     }
 
     #[test]
@@ -605,6 +630,7 @@ mod tests {
     #[test]
     fn failures_say_what_went_wrong() {
         assert!(Outcome::InsideThread.text().contains("already a thread"));
+        assert!(Outcome::GuildNotAllowed.text().contains("not enabled"));
         assert!(Outcome::EmptyPrompt.text().contains("prompt is empty"));
         assert!(Outcome::NoAnswer.text().contains("no recent answer"));
         assert!(
