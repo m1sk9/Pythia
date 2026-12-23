@@ -27,10 +27,10 @@ docker pull ghcr.io/m1sk9/pythia:v3.0.0
 
 ## Features
 
-- **Answers where you ask.** Mention Pythia in a channel, or reply to one of its messages, and it replies right there. It reads the recent channel messages every time, so it keeps no database and survives restarts.
+- **Answers where you ask.** Start a message with a mention of Pythia in a channel, or reply to one of its messages, and it replies right there. A mention later in a message is left alone. It reads the recent channel messages every time, so it keeps no database and survives restarts.
 - **Moves long conversations into a thread.** Run `/thread` in a channel and Pythia starts a thread from its latest answer. The conversation so far carries over, and you can keep talking there without mentioning it.
-- **Joins existing threads.** Mention Pythia in any thread and it answers there too, and keeps answering without further mentions.
-- **Stays out of side conversations.** In a thread, a message that replies to another person is left to that person; reply to Pythia's message, post without replying, or mention it to get an answer.
+- **Joins existing threads.** Start a message with a mention of Pythia in any thread and it answers there too, and keeps answering without further mentions.
+- **Stays out of side conversations.** In a thread, a message that replies to another person is left to that person; reply to Pythia's message, post without replying, or start with a mention of it to get an answer.
 - **One answer at a time per channel or thread.** Messages sent while Pythia is answering are covered together by its next answer, which in a channel replies to the newest message addressed to it.
 - **Reads screenshots.** With a model that accepts images, recent PNG / JPEG / WebP / GIF attachments are sent along with the text. Images are downscaled to `attachments.max_image_edge` px on the longest side before they are sent, so large screenshots still fit and cost fewer tokens.
 - **Allow-listed servers only.** Pythia answers only in the guilds listed in `discord.allowed_guilds`.

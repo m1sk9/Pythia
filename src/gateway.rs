@@ -1,7 +1,8 @@
 //! Gateway event loop: receives events from the shard, keeps the cache up to
 //! date, decides which messages to answer, hands slash commands over, and shuts
 //! the connection down on Ctrl-C / SIGTERM. In a thread, a reply to someone
-//! other than the bot does not start a turn unless it mentions the bot.
+//! other than the bot does not start a turn unless it starts with a mention of
+//! the bot.
 
 use crate::{
     command,
@@ -113,27 +114,27 @@ fn replies_to_someone_else(message: &Message, bot_id: Id<UserMarker>) -> bool {
 /// `registry` is the conversation registry's entry for the channel.
 /// In a plain channel, only messages addressed to the bot are answered.
 /// In a thread, a reply to someone other than the bot is ignored unless it
-/// mentions the bot.
+/// starts with a mention of the bot.
 pub fn decide(
     message: &Message,
     bot_id: Id<UserMarker>,
     channel: &ChannelInfo,
     registry: Option<bool>,
 ) -> Trigger {
+    let addressed = addresses_bot(message, bot_id);
     if !channel.kind.is_thread() {
-        return if addresses_bot(message, bot_id) {
+        return if addressed {
             Trigger::Continue { register: false }
         } else {
             Trigger::Ignore
         };
     }
 
-    let mentioned = message.mentions.iter().any(|mention| mention.id == bot_id);
-    if channel.locked || (!mentioned && replies_to_someone_else(message, bot_id)) {
+    if channel.locked || (!addressed && replies_to_someone_else(message, bot_id)) {
         Trigger::Ignore
     } else if channel.owner_id == Some(bot_id) || registry == Some(true) {
         Trigger::Continue { register: false }
-    } else if mentioned {
+    } else if addressed {
         Trigger::Continue { register: true }
     } else if registry.is_none() {
         Trigger::ProbeHistory
@@ -328,7 +329,13 @@ mod tests {
     const BOB: u64 = 3000;
     const GUILD: u64 = 500;
 
+    /// With `mentions_bot`, `content` follows a mention of the bot.
     fn message(content: &str, mentions_bot: bool) -> Message {
+        let content = if mentions_bot {
+            format!("<@{BOT}> {content}")
+        } else {
+            content.to_string()
+        };
         let mentions = if mentions_bot {
             json!([{"id": BOT.to_string(), "username": "pythia", "discriminator": "0",
                     "avatar": null, "bot": true, "public_flags": 0}])
@@ -364,6 +371,11 @@ mod tests {
         reply.kind = MessageType::Reply;
         reply.referenced_message = Some(Box::new(target));
         reply
+    }
+
+    fn mentioning_later(mut message: Message) -> Message {
+        message.content = format!("ask <@{BOT}> about it");
+        message
     }
 
     fn channel(kind: ChannelType) -> ChannelInfo {
@@ -448,6 +460,54 @@ mod tests {
             decide(&reply("hi", false, BOB), bot(), &text, None),
             Trigger::Ignore
         );
+    }
+
+    #[test]
+    fn mention_later_in_a_message_does_not_trigger_an_answer() {
+        let thread = channel(ChannelType::PublicThread);
+        let later = mentioning_later(message("", true));
+        let reply_to_bob = mentioning_later(reply("", true, BOB));
+
+        assert_eq!(
+            decide(&later, bot(), &channel(ChannelType::GuildText), None),
+            Trigger::Ignore
+        );
+        assert_eq!(decide(&later, bot(), &thread, Some(false)), Trigger::Ignore);
+        assert_eq!(
+            decide(&reply_to_bob, bot(), &owned_thread(), None),
+            Trigger::Ignore
+        );
+    }
+
+    #[test]
+    fn mention_later_in_a_message_does_not_stop_a_conversation() {
+        let later = mentioning_later(message("", true));
+        let thread = channel(ChannelType::PublicThread);
+
+        assert_eq!(
+            decide(&later, bot(), &owned_thread(), None),
+            Trigger::Continue { register: false }
+        );
+        assert_eq!(
+            decide(&later, bot(), &thread, Some(true)),
+            Trigger::Continue { register: false }
+        );
+        assert_eq!(decide(&later, bot(), &thread, None), Trigger::ProbeHistory);
+    }
+
+    #[test]
+    fn reply_to_the_bot_joins_an_unregistered_thread() {
+        for registry in [None, Some(false)] {
+            assert_eq!(
+                decide(
+                    &reply("hi", false, BOT),
+                    bot(),
+                    &channel(ChannelType::PublicThread),
+                    registry
+                ),
+                Trigger::Continue { register: true }
+            );
+        }
     }
 
     #[test]

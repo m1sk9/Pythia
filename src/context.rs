@@ -92,12 +92,19 @@ impl Entry {
     }
 }
 
-/// Whether the message mentions the bot or replies to one of its messages.
-/// Messages by bots and system users never do.
+/// Whether the message starts with a mention of the bot.
+fn starts_with_mention(message: &Message, bot_id: Id<UserMarker>) -> bool {
+    // `Message::mentions` does not say where a mention is, and also lists the
+    // author of the message being replied to.
+    parse_user_mention(message.content.trim_start()).is_some_and(|(id, _)| id == bot_id)
+}
+
+/// Whether the message starts with a mention of the bot or replies to one of
+/// its messages. Messages by bots and system users never do.
 pub fn addresses_bot(message: &Message, bot_id: Id<UserMarker>) -> bool {
     !message.author.bot
         && message.author.system != Some(true)
-        && (message.mentions.iter().any(|mention| mention.id == bot_id)
+        && (starts_with_mention(message, bot_id)
             || message
                 .referenced_message
                 .as_ref()
@@ -596,6 +603,40 @@ mod tests {
             &replying_to(message(3, ALICE, "hi"), &from_bob),
             bot
         ));
+    }
+
+    #[test]
+    fn only_a_mention_at_the_start_of_the_message_addresses_the_bot() {
+        let bot = Id::new(BOT);
+
+        for content in ["<@1000> hi", "<@!1000> hi", " \n<@1000>hi", "<@1000>"] {
+            assert!(
+                addresses_bot(&mentioning_bot(1, content), bot),
+                "{content:?}"
+            );
+        }
+        for content in [
+            "hi <@1000>",
+            "ask <@1000> about it",
+            "<@3000> <@1000> hi",
+            "<@&1000> hi",
+            "`<@1000>` hi",
+        ] {
+            assert!(
+                !addresses_bot(&mentioning_bot(1, content), bot),
+                "{content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mention_later_in_a_message_is_not_the_one_answered() {
+        let history = [
+            mentioning_bot(2, "I asked <@1000> already"),
+            mentioning_bot(1, "<@1000> q"),
+        ];
+
+        assert_eq!(addressed_ids(&history), Some(vec![1]));
     }
 
     #[test]
