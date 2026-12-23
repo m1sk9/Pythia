@@ -76,6 +76,8 @@ enum Outcome {
     /// The bot lacks these permissions.
     BotLacks(Permissions),
     EmptyPrompt,
+    /// A turn is running in the channel.
+    Answering,
     NoAnswer,
     MissingPermission,
     Failed,
@@ -116,6 +118,10 @@ impl Outcome {
             ),
             Self::EmptyPrompt => {
                 "The prompt is empty. Write a question, or leave `prompt` out to continue from the latest answer."
+                    .to_string()
+            }
+            Self::Answering => {
+                "Pythia is still answering in this channel. Run `/thread` again when it is done."
                     .to_string()
             }
             Self::NoAnswer => {
@@ -337,6 +343,11 @@ async fn split_off(
     channel: &Channel,
     invoker: &str,
 ) -> Outcome {
+    // The thread would start from the part posted last, and the parts after it
+    // would stay outside the thread's context.
+    if state.scheduler.is_busy(channel.id) {
+        return Outcome::Answering;
+    }
     let history = match orchestrator::fetch_history(state, channel.id, None).await {
         Ok(history) => history,
         Err(error) => {
@@ -731,6 +742,7 @@ mod tests {
                 .contains("Read Message History")
         );
         assert!(Outcome::EmptyPrompt.text().contains("prompt is empty"));
+        assert!(Outcome::Answering.text().contains("still answering"));
         assert!(Outcome::NoAnswer.text().contains("no recent answer"));
         assert!(
             Outcome::MissingPermission
