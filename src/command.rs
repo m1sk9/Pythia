@@ -73,6 +73,8 @@ enum Outcome {
     InsideThread,
     /// The invoking user lacks these permissions.
     UserLacks(Permissions),
+    /// The bot lacks these permissions.
+    BotLacks(Permissions),
     EmptyPrompt,
     NoAnswer,
     MissingPermission,
@@ -80,8 +82,8 @@ enum Outcome {
 }
 
 impl Outcome {
-    /// The outcome of a failed request to create a thread, from `answer` if
-    /// given, by Discord's error code.
+    /// The outcome of a failed request to read the history or to create a
+    /// thread, from `answer` if given, by Discord's error code.
     fn from_error_code(code: Option<u64>, answer: Option<Id<MessageMarker>>) -> Self {
         match (code, answer) {
             // A thread started from a message shares the message's id.
@@ -108,6 +110,10 @@ impl Outcome {
                 "You are not allowed to do that here. You need these permissions in this channel: {}.",
                 permissions::names(missing)
             ),
+            Self::BotLacks(missing) => format!(
+                "Pythia is not allowed to do that here. It needs these permissions in this channel: {}.",
+                permissions::names(missing)
+            ),
             Self::EmptyPrompt => {
                 "The prompt is empty. Write a question, or leave `prompt` out to continue from the latest answer."
                     .to_string()
@@ -117,7 +123,7 @@ impl Outcome {
                     .to_string()
             }
             Self::MissingPermission => {
-                "Pythia is not allowed to do that here. Check that it can create public threads in this channel."
+                "Pythia is not allowed to do that here. Check that it can view this channel, read its message history, and create public threads."
                     .to_string()
             }
             Self::Failed => "Could not start a thread. Try again later.".to_string(),
@@ -202,6 +208,17 @@ fn plan(
     let missing = permissions::missing(granted, required);
     if !missing.is_empty() {
         return Err(Outcome::UserLacks(missing));
+    }
+
+    // Discord returns an empty history instead of an error without Read
+    // Message History, and a thread the bot cannot answer in is of no use.
+    let required = permissions::to_answer(true) | Permissions::CREATE_PUBLIC_THREADS;
+    let missing = interaction
+        .app_permissions
+        .map(|granted| permissions::missing(granted, required))
+        .unwrap_or(Permissions::empty());
+    if !missing.is_empty() {
+        return Err(Outcome::BotLacks(missing));
     }
     Ok(request)
 }
@@ -324,7 +341,8 @@ async fn split_off(
         Ok(history) => history,
         Err(error) => {
             tracing::warn!(error = format!("{error:#}"), channel_id = %channel.id, "failed to fetch history");
-            return Outcome::Failed;
+            let code = error.downcast_ref().and_then(error_code);
+            return Outcome::from_error_code(code, None);
         }
     };
     let Some(answer) = newest_bot_answer(&history, bot_id) else {
@@ -567,6 +585,25 @@ mod tests {
     }
 
     #[test]
+    fn permissions_the_bot_lacks_are_reported() {
+        let needed = permissions::to_answer(true) | Permissions::CREATE_PUBLIC_THREADS;
+        let user = Permissions::all();
+
+        for command in [command_with(json!([])), with_prompt("question")] {
+            assert_eq!(
+                plan_with(
+                    &command,
+                    user,
+                    Some(needed - Permissions::READ_MESSAGE_HISTORY)
+                ),
+                Err(Outcome::BotLacks(Permissions::READ_MESSAGE_HISTORY))
+            );
+            assert!(plan_with(&command, user, Some(needed)).is_ok());
+            assert!(plan_with(&command, user, None).is_ok());
+        }
+    }
+
+    #[test]
     fn command_is_refused_inside_a_thread() {
         for command in [command_with(json!([])), with_prompt("question")] {
             assert_eq!(
@@ -687,6 +724,11 @@ mod tests {
             Outcome::UserLacks(Permissions::CREATE_PUBLIC_THREADS)
                 .text()
                 .contains("Create Public Threads")
+        );
+        assert!(
+            Outcome::BotLacks(Permissions::READ_MESSAGE_HISTORY)
+                .text()
+                .contains("Read Message History")
         );
         assert!(Outcome::EmptyPrompt.text().contains("prompt is empty"));
         assert!(Outcome::NoAnswer.text().contains("no recent answer"));
