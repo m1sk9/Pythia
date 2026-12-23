@@ -1,13 +1,12 @@
 //! Gateway event loop: receives events from the shard, keeps the cache up to
-//! date, decides which messages start or continue a conversation, and shuts
+//! date, decides which messages to answer, hands slash commands over, and shuts
 //! the connection down on Ctrl-C / SIGTERM. In a thread, a reply to someone
 //! other than the bot does not start a turn unless it mentions the bot.
 
 use crate::{
-    context::display_name,
-    orchestrator::{self, AppState},
-    reply,
-    thread::thread_name,
+    command,
+    context::addresses_bot,
+    orchestrator::{self, AppState, Venue},
 };
 use std::sync::{Arc, OnceLock};
 use twilight_gateway::{CloseFrame, Event, EventTypeFlags, Shard, StreamExt};
@@ -79,15 +78,13 @@ impl From<&Channel> for ChannelInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trigger {
     Ignore,
-    /// Answer in the message's thread; `register` marks the thread as a
+    /// Answer in the message's channel or thread; `register` marks the thread as a
     /// conversation first.
     Continue {
         register: bool,
     },
     /// The thread has not been checked yet: look for the bot in its history.
     ProbeHistory,
-    /// Create a thread from the message and answer there.
-    StartThread,
 }
 
 /// Whether a message can trigger a turn at all, before looking at its channel.
@@ -114,6 +111,7 @@ fn replies_to_someone_else(message: &Message, bot_id: Id<UserMarker>) -> bool {
 
 /// Decides how to respond to a candidate message posted in `channel`.
 /// `registry` is the conversation registry's entry for the channel.
+/// In a plain channel, only messages addressed to the bot are answered.
 /// In a thread, a reply to someone other than the bot is ignored unless it
 /// mentions the bot.
 pub fn decide(
@@ -122,16 +120,15 @@ pub fn decide(
     channel: &ChannelInfo,
     registry: Option<bool>,
 ) -> Trigger {
-    let mentioned = message.mentions.iter().any(|mention| mention.id == bot_id);
-
     if !channel.kind.is_thread() {
-        return if mentioned {
-            Trigger::StartThread
+        return if addresses_bot(message, bot_id) {
+            Trigger::Continue { register: false }
         } else {
             Trigger::Ignore
         };
     }
 
+    let mentioned = message.mentions.iter().any(|mention| mention.id == bot_id);
     if channel.locked || (!mentioned && replies_to_someone_else(message, bot_id)) {
         Trigger::Ignore
     } else if channel.owner_id == Some(bot_id) || registry == Some(true) {
@@ -180,6 +177,12 @@ pub async fn run(mut shard: Shard, state: Arc<AppState>) -> anyhow::Result<()> {
                             "connected to Discord gateway"
                         );
                         let _ = BOT_USER_ID.set(ready.user.id);
+                        tokio::spawn(command::register(Arc::clone(&state), ready.application.id));
+                    }
+                    Event::InteractionCreate(interaction) if !closing => {
+                        if let Some(bot_id) = bot_user_id() {
+                            tokio::spawn(command::handle(Arc::clone(&state), bot_id, interaction.0));
+                        }
                     }
                     Event::MessageCreate(message) if !closing => {
                         if let Some(bot_id) = bot_user_id() {
@@ -218,29 +221,35 @@ async fn handle_message(state: Arc<AppState>, bot_id: Id<UserMarker>, message: M
             return;
         }
     };
-    let thread = message.channel_id;
-    let registry = state.registry.get(thread);
+    let channel_id = message.channel_id;
+    let registry = state.registry.get(channel_id);
+    let venue = if channel.kind.is_thread() {
+        Venue::Thread {
+            parent: channel.parent_id,
+        }
+    } else {
+        Venue::Channel
+    };
 
     match decide(&message, bot_id, &channel, registry) {
         Trigger::Ignore => {}
         Trigger::Continue { register } => {
             if register {
-                state.registry.set(thread, true);
+                state.registry.set(channel_id, true);
             }
-            orchestrator::schedule_turns(state, bot_id, thread, channel.parent_id);
+            orchestrator::schedule_turns(state, bot_id, channel_id, venue);
         }
-        Trigger::ProbeHistory => match has_bot_message(&state, bot_id, thread).await {
+        Trigger::ProbeHistory => match has_bot_message(&state, bot_id, channel_id).await {
             Ok(is_conversation) => {
-                state.registry.set(thread, is_conversation);
+                state.registry.set(channel_id, is_conversation);
                 if is_conversation {
-                    orchestrator::schedule_turns(state, bot_id, thread, channel.parent_id);
+                    orchestrator::schedule_turns(state, bot_id, channel_id, venue);
                 }
             }
             Err(error) => {
-                tracing::warn!(error = format!("{error:#}"), thread_id = %thread, "failed to read thread history");
+                tracing::warn!(error = format!("{error:#}"), thread_id = %channel_id, "failed to read thread history");
             }
         },
-        Trigger::StartThread => start_thread(state, bot_id, &message).await,
     }
 }
 
@@ -270,40 +279,6 @@ async fn has_bot_message(
         .models()
         .await?;
     Ok(history.iter().any(|message| message.author.id == bot_id))
-}
-
-#[cfg_attr(coverage_nightly, coverage(off))]
-async fn start_thread(state: Arc<AppState>, bot_id: Id<UserMarker>, message: &Message) {
-    let name = thread_name(display_name(message), message.timestamp, &state.timezone);
-    let created = async {
-        state
-            .http
-            .create_thread_from_message(message.channel_id, message.id, &name)
-            .await?
-            .model()
-            .await
-            .map_err(anyhow::Error::from)
-    }
-    .await;
-
-    match created {
-        Ok(thread) => {
-            state.registry.set(thread.id, true);
-            orchestrator::schedule_turns(state, bot_id, thread.id, Some(message.channel_id));
-        }
-        Err(error) => {
-            tracing::warn!(error = format!("{error:#}"), channel_id = %message.channel_id, "failed to create thread");
-            let embed = reply::notice_embed(
-                "Could not start a thread",
-                "Pythia answers in threads. Check that it can create public threads in this channel.",
-            );
-            if let Err(error) =
-                reply::post_embed(&state.http, message.channel_id, Some(message.id), embed).await
-            {
-                tracing::error!(%error, "failed to post thread creation error");
-            }
-        }
-    }
 }
 
 /// Resolves on Ctrl-C, or on SIGTERM where available (`docker stop`).
@@ -438,15 +413,39 @@ mod tests {
     }
 
     #[test]
-    fn mention_in_a_plain_channel_starts_a_thread() {
+    fn mention_in_a_plain_channel_is_answered_there() {
         let text = channel(ChannelType::GuildText);
 
         assert_eq!(
             decide(&message("hi", true), bot(), &text, None),
-            Trigger::StartThread
+            Trigger::Continue { register: false }
         );
         assert_eq!(
             decide(&message("hi", false), bot(), &text, None),
+            Trigger::Ignore
+        );
+    }
+
+    #[test]
+    fn reply_to_the_bot_without_a_ping_in_a_plain_channel_is_answered() {
+        let text = channel(ChannelType::GuildText);
+
+        assert_eq!(
+            decide(&reply("hi", false, BOT), bot(), &text, None),
+            Trigger::Continue { register: false }
+        );
+    }
+
+    #[test]
+    fn reply_to_another_user_in_a_plain_channel_is_answered_only_when_mentioned() {
+        let text = channel(ChannelType::GuildText);
+
+        assert_eq!(
+            decide(&reply("hi", true, BOB), bot(), &text, None),
+            Trigger::Continue { register: false }
+        );
+        assert_eq!(
+            decide(&reply("hi", false, BOB), bot(), &text, None),
             Trigger::Ignore
         );
     }
@@ -607,19 +606,6 @@ mod tests {
                 None
             ),
             Trigger::Ignore
-        );
-    }
-
-    #[test]
-    fn reply_to_another_user_in_a_plain_channel_still_starts_a_thread_when_mentioned() {
-        assert_eq!(
-            decide(
-                &reply("hi", true, BOB),
-                bot(),
-                &channel(ChannelType::GuildText),
-                None
-            ),
-            Trigger::StartThread
         );
     }
 }

@@ -190,7 +190,7 @@ pub struct LlmConfig {
 #[derive(Deserialize, Debug)]
 #[serde(default)]
 pub struct ContextConfig {
-    /// Thread messages fetched per turn (Discord allows at most 100 per request).
+    /// Messages fetched per turn from the channel or thread (Discord allows at most 100 per request).
     pub max_messages: u8,
     /// Character budget for the whole context.
     pub max_chars: usize,
@@ -304,7 +304,7 @@ impl Default for ThreadConfig {
 #[derive(Deserialize, Debug)]
 #[serde(default)]
 pub struct LimitsConfig {
-    /// Concurrent generations across all threads.
+    /// Concurrent generations across all channels and threads.
     pub max_concurrent: usize,
 }
 

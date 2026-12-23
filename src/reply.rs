@@ -313,15 +313,6 @@ pub fn error_embed(error: &LlmError) -> Embed {
         .build()
 }
 
-/// An embed for failures outside the model call, e.g. thread creation.
-pub fn notice_embed(title: &str, description: &str) -> Embed {
-    EmbedBuilder::new()
-        .title(title)
-        .description(description)
-        .color(ERROR_COLOR)
-        .build()
-}
-
 fn truncate_field(value: &str) -> String {
     if value.chars().count() <= MAX_FIELD_CHARS {
         return value.to_string();

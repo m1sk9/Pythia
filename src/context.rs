@@ -1,4 +1,4 @@
-//! Turns thread history into the chat messages sent to the model.
+//! Turns channel or thread history into the chat messages sent to the model.
 //!
 //! Everything here is pure: the orchestrator fetches the messages and passes
 //! them in, so the rules can be tested without Discord.
@@ -26,10 +26,13 @@ const IMAGE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "webp", "gif"];
 
 /// What [`build_context`] reads.
 pub struct ContextInput<'a> {
-    /// Thread messages as returned by Discord, newest first.
+    /// Messages of the channel or thread as returned by Discord, newest first.
     pub history_newest_first: &'a [Message],
     /// The parent-channel message the thread was started from, if any.
     pub starter: Option<&'a Message>,
+    /// Parent-channel messages older than the starter, newest first; empty
+    /// unless the thread was split off from one of the bot's answers.
+    pub preceding_newest_first: &'a [Message],
     pub bot_id: Id<UserMarker>,
     /// Character budget for all messages; the system prompt and images do not count.
     pub max_chars: usize,
@@ -48,7 +51,7 @@ pub struct BuiltContext {
 
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 pub enum ContextError {
-    #[error("the thread has no user message to answer")]
+    #[error("there is no user message to answer")]
     NoUserMessage,
 }
 
@@ -89,13 +92,60 @@ impl Entry {
     }
 }
 
-/// The starter (unless the history already has it) followed by the history, oldest first.
+/// Whether the message mentions the bot or replies to one of its messages.
+/// Messages by bots and system users never do.
+pub fn addresses_bot(message: &Message, bot_id: Id<UserMarker>) -> bool {
+    !message.author.bot
+        && message.author.system != Some(true)
+        && (message.mentions.iter().any(|mention| mention.id == bot_id)
+            || message
+                .referenced_message
+                .as_ref()
+                .is_some_and(|target| target.author.id == bot_id))
+}
+
+/// The part of a channel's history that ends with the newest message
+/// addressed to the bot, or `None` when there is none or the bot has already
+/// replied to it.
+pub fn addressed_history(
+    history_newest_first: &[Message],
+    bot_id: Id<UserMarker>,
+) -> Option<&[Message]> {
+    // A bare mention is skipped: it would be dropped from the context, and an
+    // unrelated older message would be answered in its place.
+    let target = history_newest_first
+        .iter()
+        .position(|message| addresses_bot(message, bot_id) && is_user_entry(message, bot_id))?;
+    let (newer, addressed) = history_newest_first.split_at(target);
+    let answered = newer.iter().any(|message| {
+        message.author.id == bot_id
+            && message
+                .reference
+                .as_ref()
+                .is_some_and(|reference| reference.message_id == Some(addressed[0].id))
+    });
+    (!answered).then_some(addressed)
+}
+
+/// The preceding messages, the starter (unless the history already has it),
+/// and the history, oldest first.
 fn chronological<'a>(
     history_newest_first: &'a [Message],
     starter: Option<&'a Message>,
+    preceding_newest_first: &'a [Message],
 ) -> impl Iterator<Item = &'a Message> + Clone {
     let starter = starter.filter(|starter| history_newest_first.iter().all(|m| m.id != starter.id));
-    starter.into_iter().chain(history_newest_first.iter().rev())
+    preceding_newest_first
+        .iter()
+        .rev()
+        .chain(starter)
+        .chain(history_newest_first.iter().rev())
+}
+
+/// Whether [`build_context`] keeps the message as a user message.
+fn is_user_entry(message: &Message, bot_id: Id<UserMarker>) -> bool {
+    to_entry(message, bot_id, &HashMap::new(), &HashMap::new())
+        .is_some_and(|entry| entry.role == Role::User)
 }
 
 /// The user messages that [`build_context`] keeps, newest first, before
@@ -103,14 +153,11 @@ fn chronological<'a>(
 pub fn user_messages_newest_first<'a>(
     history_newest_first: &'a [Message],
     starter: Option<&'a Message>,
+    preceding_newest_first: &'a [Message],
     bot_id: Id<UserMarker>,
 ) -> Vec<&'a Message> {
-    let no_names = HashMap::new();
-    let mut messages: Vec<_> = chronological(history_newest_first, starter)
-        .filter(|message| {
-            to_entry(message, bot_id, &no_names, &HashMap::new())
-                .is_some_and(|entry| entry.role == Role::User)
-        })
+    let mut messages: Vec<_> = chronological(history_newest_first, starter, preceding_newest_first)
+        .filter(|message| is_user_entry(message, bot_id))
         .collect();
     messages.reverse();
     messages
@@ -118,7 +165,11 @@ pub fn user_messages_newest_first<'a>(
 
 /// Builds the chat messages for one turn.
 pub fn build_context(input: ContextInput<'_>) -> Result<BuiltContext, ContextError> {
-    let chronological = chronological(input.history_newest_first, input.starter);
+    let chronological = chronological(
+        input.history_newest_first,
+        input.starter,
+        input.preceding_newest_first,
+    );
     let speakers: HashMap<_, _> = chronological
         .clone()
         .map(|message| (message.author.id, display_name(message)))
@@ -142,6 +193,15 @@ pub fn build_context(input: ContextInput<'_>) -> Result<BuiltContext, ContextErr
         .rposition(|entry| entry.role == Role::User)
         .ok_or(ContextError::NoUserMessage)?;
     let reply_to = entries[newest_user].id;
+    // Preceding messages belong to the parent channel, where they were
+    // answered already; they are only background for the thread.
+    if input
+        .preceding_newest_first
+        .iter()
+        .any(|message| message.id == reply_to)
+    {
+        return Err(ContextError::NoUserMessage);
+    }
     entries.truncate(newest_user + 1);
 
     Ok(BuiltContext {
@@ -336,7 +396,7 @@ fn parse_user_mention(s: &str) -> Option<(Id<UserMarker>, usize)> {
 }
 
 // twilight's `Mention` drops `global_name`, so a user who has not spoken in
-// the thread cannot be named the way `display_name` would.
+// the conversation cannot be named the way `display_name` would.
 fn mention_name(mention: &Mention) -> &str {
     mention
         .member
@@ -456,6 +516,7 @@ mod tests {
         build_context(ContextInput {
             history_newest_first,
             starter,
+            preceding_newest_first: &[],
             bot_id: Id::new(BOT),
             max_chars,
             images: &HashMap::new(),
@@ -469,11 +530,182 @@ mod tests {
         build_context(ContextInput {
             history_newest_first,
             starter: None,
+            preceding_newest_first: &[],
             bot_id: Id::new(BOT),
             max_chars: 32_000,
             images,
         })
         .unwrap()
+    }
+
+    fn build_after(
+        history_newest_first: &[Message],
+        starter: &Message,
+        preceding_newest_first: &[Message],
+    ) -> Result<BuiltContext, ContextError> {
+        build_context(ContextInput {
+            history_newest_first,
+            starter: Some(starter),
+            preceding_newest_first,
+            bot_id: Id::new(BOT),
+            max_chars: 32_000,
+            images: &HashMap::new(),
+        })
+    }
+
+    fn mentioning_bot(id: u64, content: &str) -> Message {
+        let mut message = message(id, ALICE, content);
+        message.mentions = vec![mention(BOT, "pythia", None)];
+        message
+    }
+
+    fn replying_to(mut message: Message, target: &Message) -> Message {
+        message.kind = MessageType::Reply;
+        message.reference = Some(
+            serde_json::from_value(json!({
+                "channel_id": "1", "message_id": target.id.to_string(),
+            }))
+            .unwrap(),
+        );
+        message.referenced_message = Some(Box::new(target.clone()));
+        message
+    }
+
+    fn addressed_ids(history_newest_first: &[Message]) -> Option<Vec<u64>> {
+        addressed_history(history_newest_first, Id::new(BOT))
+            .map(|messages| messages.iter().map(|m| m.id.get()).collect())
+    }
+
+    #[test]
+    fn mentions_and_replies_to_the_bot_address_it() {
+        let answer = message(1, BOT, "answer");
+        let from_bob = message(2, BOB, "hello");
+        let bot = Id::new(BOT);
+
+        assert!(addresses_bot(&mentioning_bot(3, "<@1000> hi"), bot));
+        assert!(addresses_bot(
+            &replying_to(message(3, ALICE, "more"), &answer),
+            bot
+        ));
+        assert!(addresses_bot(
+            &replying_to(mentioning_bot(3, "<@1000> what?"), &from_bob),
+            bot
+        ));
+        assert!(!addresses_bot(&message(3, ALICE, "hi"), bot));
+        assert!(!addresses_bot(
+            &replying_to(message(3, ALICE, "hi"), &from_bob),
+            bot
+        ));
+    }
+
+    #[test]
+    fn bots_and_system_users_never_address_the_bot() {
+        let mut other_bot = mentioning_bot(1, "<@1000> hi");
+        other_bot.author.bot = true;
+        let mut system = mentioning_bot(1, "<@1000> hi");
+        system.author.system = Some(true);
+
+        assert!(!addresses_bot(&other_bot, Id::new(BOT)));
+        assert!(!addresses_bot(&system, Id::new(BOT)));
+    }
+
+    #[test]
+    fn addressed_history_ends_with_the_newest_message_to_the_bot() {
+        let history = [
+            message(5, BOB, "unrelated"),
+            mentioning_bot(4, "<@1000> second"),
+            message(3, BOB, "chatter"),
+            mentioning_bot(2, "<@1000> first"),
+            message(1, BOB, "earlier"),
+        ];
+
+        assert_eq!(addressed_ids(&history), Some(vec![4, 3, 2, 1]));
+    }
+
+    #[test]
+    fn history_without_a_message_to_the_bot_is_not_addressed() {
+        assert_eq!(addressed_ids(&[message(1, ALICE, "hi")]), None);
+        assert_eq!(addressed_ids(&[]), None);
+    }
+
+    #[test]
+    fn message_the_bot_already_replied_to_is_not_answered_again() {
+        let question = mentioning_bot(1, "<@1000> q");
+        let answer = replying_to(message(2, BOT, "a"), &question);
+        let follow_up = replying_to(message(3, ALICE, "and?"), &answer);
+
+        assert_eq!(addressed_ids(&[answer.clone(), question.clone()]), None);
+        assert_eq!(
+            addressed_ids(&[follow_up, answer, question]),
+            Some(vec![3, 2, 1])
+        );
+    }
+
+    #[test]
+    fn answer_to_an_older_message_does_not_cover_the_newest_one() {
+        let first = mentioning_bot(1, "<@1000> first");
+        let second = mentioning_bot(2, "<@1000> second");
+        let answer = replying_to(message(3, BOT, "to the first"), &first);
+
+        assert_eq!(addressed_ids(&[answer, second, first]), Some(vec![2, 1]));
+    }
+
+    #[test]
+    fn reply_by_another_user_does_not_count_as_an_answer() {
+        let question = mentioning_bot(1, "<@1000> q");
+        let from_bob = replying_to(message(2, BOB, "I know"), &question);
+
+        assert_eq!(addressed_ids(&[from_bob, question]), Some(vec![1]));
+    }
+
+    #[test]
+    fn bare_mention_does_not_cause_another_message_to_be_answered() {
+        assert_eq!(
+            addressed_ids(&[mentioning_bot(2, "<@1000>"), message(1, BOB, "hi")]),
+            None
+        );
+    }
+
+    #[test]
+    fn preceding_messages_come_before_the_starter_and_join_a_split_answer() {
+        let preceding = [message(2, BOT, "part 1"), message(1, ALICE, "question")];
+        let starter = message(3, BOT, "part 2");
+        let history = [message(4, ALICE, "next")];
+
+        assert_eq!(
+            texts(&build_after(&history, &starter, &preceding).unwrap()),
+            [
+                (Role::User, "alice: question"),
+                (Role::Assistant, "part 1\npart 2"),
+                (Role::User, "alice: next"),
+            ]
+        );
+    }
+
+    #[test]
+    fn preceding_messages_alone_are_not_answered() {
+        let preceding = [message(1, ALICE, "question")];
+        let starter = message(2, BOT, "answer");
+
+        assert_eq!(
+            build_after(&[], &starter, &preceding),
+            Err(ContextError::NoUserMessage)
+        );
+    }
+
+    #[test]
+    fn preceding_user_messages_are_image_candidates() {
+        let preceding = [message(1, ALICE, "look")];
+        let starter = message(2, BOT, "answer");
+        let history = [message(3, ALICE, "next")];
+
+        let ids: Vec<_> =
+            user_messages_newest_first(&history, Some(&starter), &preceding, Id::new(BOT))
+                .iter()
+                .map(|m| m.id.get())
+                .collect();
+
+        assert_eq!(ids, [3, 1]);
     }
 
     fn image_attachment(id: u64, filename: &str) -> Attachment {
@@ -548,7 +780,7 @@ mod tests {
         ];
         let starter = message(1, BOB, "first");
 
-        let ids: Vec<_> = user_messages_newest_first(&history, Some(&starter), Id::new(BOT))
+        let ids: Vec<_> = user_messages_newest_first(&history, Some(&starter), &[], Id::new(BOT))
             .iter()
             .map(|m| m.id.get())
             .collect();
@@ -878,6 +1110,7 @@ mod tests {
         let context = build_context(ContextInput {
             history_newest_first: &[long],
             starter: None,
+            preceding_newest_first: &[],
             bot_id: Id::new(BOT),
             max_chars: 30,
             images: &images,
