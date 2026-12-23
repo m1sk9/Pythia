@@ -33,6 +33,7 @@ docker pull ghcr.io/m1sk9/pythia:v3.0.0
 - **Joins existing threads.** Start a message with a mention of Pythia in any thread and it answers there too, and keeps answering without further mentions.
 - **Stays out of side conversations.** In a thread, a message that replies to another person is left to that person; reply to Pythia's message, post without replying, or start with a mention of it to get an answer.
 - **One answer at a time per channel or thread.** Messages sent while Pythia is answering are covered together by its next answer, which in a channel replies to the newest message addressed to it.
+- **Knows what you reply to.** When you reply to an older message, its author and the start of its text are sent along, so the answer is about that message.
 - **Reads screenshots.** With a model that accepts images, recent PNG / JPEG / WebP / GIF attachments are sent along with the text. Images are downscaled to `attachments.max_image_edge` px on the longest side before they are sent, so large screenshots still fit and cost fewer tokens.
 - **Allow-listed servers only.** Pythia answers only in the guilds listed in `discord.allowed_guilds`.
 - **Powered by [OpenRouter](https://openrouter.ai/).** Any chat model on OpenRouter can be used.
