@@ -254,6 +254,50 @@ mod tests {
         newest_bot_answer(history_newest_first, Id::new(BOT)).map(|message| message.id.get())
     }
 
+    fn interaction(nick: Option<&str>, global_name: Option<&str>) -> Interaction {
+        serde_json::from_value(json!({
+            "id": "1",
+            "application_id": "2",
+            "type": 2,
+            "data": {"id": "4", "name": "thread", "type": 1},
+            "token": "token",
+            "version": 1,
+            "guild_id": "3",
+            "authorizing_integration_owners": {},
+            "entitlements": [],
+            "member": {
+                "user": {"id": ALICE.to_string(), "username": "alice", "discriminator": "0",
+                         "avatar": null, "global_name": global_name},
+                "nick": nick,
+                "roles": [],
+                "joined_at": "2026-10-02T14:40:00.000000+00:00",
+                "deaf": false,
+                "mute": false,
+                "flags": 0,
+                "permissions": "0",
+            },
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn invoker_is_named_by_nick_then_global_name_then_username() {
+        assert_eq!(
+            invoker_name(&interaction(Some("Ali"), Some("Alice"))),
+            "Ali"
+        );
+        assert_eq!(invoker_name(&interaction(None, Some("Alice"))), "Alice");
+        assert_eq!(invoker_name(&interaction(None, None)), "alice");
+    }
+
+    #[test]
+    fn invoker_without_a_user_is_named_after_the_bot() {
+        let mut anonymous = interaction(None, None);
+        anonymous.member = None;
+
+        assert_eq!(invoker_name(&anonymous), "Pythia");
+    }
+
     #[test]
     fn thread_command_is_valid_and_takes_no_options() {
         let command = thread_command();
