@@ -142,10 +142,17 @@ pub fn addressed_history(
         .iter()
         .position(|message| asks_bot(message, bot_id))?;
     let (newer, addressed) = history_newest_first.split_at(target);
-    (!has_reply_by_bot(newer, addressed[0].id, bot_id)).then_some(addressed)
+    // Errors count as replies here: a bare mention does not start a turn in a
+    // channel, so only a turn scheduled before the error could get this far.
+    let answered = newer
+        .iter()
+        .any(|message| is_reply_by_bot(message, addressed[0].id, bot_id));
+    (!answered).then_some(addressed)
 }
 
 /// Whether the newest user message of a thread already has the bot's answer.
+/// An error does not count once a user has posted again, e.g. a bare mention
+/// to ask for another try.
 pub fn is_answered(
     history_newest_first: &[Message],
     starter: Option<&Message>,
@@ -157,14 +164,16 @@ pub fn is_answered(
     {
         Some(newest) => {
             let (newer, rest) = history_newest_first.split_at(newest);
-            has_reply_by_bot(newer, rest[0].id, bot_id)
+            is_settled(newer, |message| {
+                is_reply_by_bot(message, rest[0].id, bot_id)
+            })
         }
         // An answer to the starter has no reference, because the starter is in
         // the parent channel. With no other user message in the thread, every
         // post of the bot there answers the starter.
         None => {
             starter.is_some_and(|starter| is_user_entry(starter, bot_id))
-                && history_newest_first.iter().any(|message| {
+                && is_settled(history_newest_first, |message| {
                     message.author.id == bot_id
                         && matches!(message.kind, MessageType::Regular | MessageType::Reply)
                 })
@@ -172,18 +181,24 @@ pub fn is_answered(
     }
 }
 
-fn has_reply_by_bot(
-    messages: &[Message],
-    target: Id<MessageMarker>,
-    bot_id: Id<UserMarker>,
-) -> bool {
-    messages.iter().any(|message| {
-        message.author.id == bot_id
-            && message
-                .reference
-                .as_ref()
-                .is_some_and(|reference| reference.message_id == Some(target))
+/// Whether one of the posts selected by `is_response` is an answer, or an
+/// error with no user post after it.
+fn is_settled(newest_first: &[Message], is_response: impl Fn(&Message) -> bool) -> bool {
+    newest_first.iter().enumerate().any(|(i, message)| {
+        // Errors are embeds without content. They are not ignored outright: a
+        // turn scheduled before the error would repeat the failed request.
+        is_response(message)
+            && (!message.content.is_empty()
+                || newest_first[..i].iter().all(|later| later.author.bot))
     })
+}
+
+fn is_reply_by_bot(message: &Message, target: Id<MessageMarker>, bot_id: Id<UserMarker>) -> bool {
+    message.author.id == bot_id
+        && message
+            .reference
+            .as_ref()
+            .is_some_and(|reference| reference.message_id == Some(target))
 }
 
 /// The preceding messages, the starter (unless the history already has it),
@@ -984,6 +999,67 @@ mod tests {
             Some(&starter),
             bot
         ));
+    }
+
+    fn error(id: u64) -> Message {
+        let mut message = message(id, BOT, "");
+        message.embeds = vec![error_embed(&LlmError::Timeout {
+            model: "test/model".to_string(),
+            retries: 0,
+            status: None,
+        })];
+        message
+    }
+
+    #[test]
+    fn bare_mention_or_sticker_after_an_error_asks_again() {
+        let bot = Id::new(BOT);
+        for question in [message(1, ALICE, "q"), prompt(1, "alice", "q")] {
+            let failed = replying_to(error(2), &question);
+            for retry in [mentioning_bot(3, "<@1000>"), message(3, ALICE, "")] {
+                let history = [retry, failed.clone(), question.clone()];
+
+                assert!(!is_answered(&history, None, bot));
+                assert_eq!(build(&history, None).reply_to, question.id);
+            }
+        }
+    }
+
+    #[test]
+    fn bare_mention_after_an_error_answers_the_starter_again() {
+        let starter = message(1, ALICE, "<@1000> q");
+        let history = [mentioning_bot(3, "<@1000>"), error(2)];
+
+        assert!(!is_answered(&history, Some(&starter), Id::new(BOT)));
+    }
+
+    #[test]
+    fn error_is_not_repeated_until_a_user_posts_again() {
+        let bot = Id::new(BOT);
+        let question = message(1, ALICE, "q");
+        let failed = replying_to(error(3), &question);
+        let during_the_turn = mentioning_bot(2, "<@1000>");
+
+        assert!(is_answered(
+            &[failed, during_the_turn, question.clone()],
+            None,
+            bot
+        ));
+        assert!(is_answered(&[error(2)], Some(&question), bot));
+    }
+
+    #[test]
+    fn answer_after_a_retry_settles_the_question() {
+        let question = message(1, ALICE, "q");
+        let history = [
+            mentioning_bot(5, "<@1000>"),
+            replying_to(message(4, BOT, "a"), &question),
+            mentioning_bot(3, "<@1000>"),
+            replying_to(error(2), &question),
+            question,
+        ];
+
+        assert!(is_answered(&history, None, Id::new(BOT)));
     }
 
     #[test]
