@@ -477,6 +477,25 @@ mod tests {
         assert_eq!(body.get("content"), None);
     }
 
+    #[tokio::test]
+    async fn embed_reply_tolerates_a_deleted_target_and_pings_no_one() {
+        let http = twilight_http::Client::new(String::new());
+        let request = embed_request(
+            &http,
+            Id::new(1),
+            Some(Id::new(42)),
+            &[prompt_embed("alice", "hi")],
+            &AllowedMentions::default(),
+        )
+        .try_into_request()
+        .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(request.body().unwrap()).unwrap();
+
+        assert_eq!(body["message_reference"]["message_id"], "42");
+        assert_eq!(body["message_reference"]["fail_if_not_exists"], false);
+        assert_eq!(body["allowed_mentions"], serde_json::json!({"parse": []}));
+    }
+
     #[test]
     fn text_within_the_limit_is_one_part() {
         let text = "a".repeat(2000);
