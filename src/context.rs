@@ -139,14 +139,48 @@ pub fn addressed_history(
         .iter()
         .position(|message| asks_bot(message, bot_id))?;
     let (newer, addressed) = history_newest_first.split_at(target);
-    let answered = newer.iter().any(|message| {
+    (!has_reply_by_bot(newer, addressed[0].id, bot_id)).then_some(addressed)
+}
+
+/// Whether the newest user message of a thread already has the bot's answer.
+pub fn is_answered(
+    history_newest_first: &[Message],
+    starter: Option<&Message>,
+    bot_id: Id<UserMarker>,
+) -> bool {
+    match history_newest_first
+        .iter()
+        .position(|message| is_user_entry(message, bot_id))
+    {
+        Some(newest) => {
+            let (newer, rest) = history_newest_first.split_at(newest);
+            has_reply_by_bot(newer, rest[0].id, bot_id)
+        }
+        // An answer to the starter has no reference, because the starter is in
+        // the parent channel. With no other user message in the thread, every
+        // post of the bot there answers the starter.
+        None => {
+            starter.is_some_and(|starter| is_user_entry(starter, bot_id))
+                && history_newest_first.iter().any(|message| {
+                    message.author.id == bot_id
+                        && matches!(message.kind, MessageType::Regular | MessageType::Reply)
+                })
+        }
+    }
+}
+
+fn has_reply_by_bot(
+    messages: &[Message],
+    target: Id<MessageMarker>,
+    bot_id: Id<UserMarker>,
+) -> bool {
+    messages.iter().any(|message| {
         message.author.id == bot_id
             && message
                 .reference
                 .as_ref()
-                .is_some_and(|reference| reference.message_id == Some(addressed[0].id))
-    });
-    (!answered).then_some(addressed)
+                .is_some_and(|reference| reference.message_id == Some(target))
+    })
 }
 
 /// The preceding messages, the starter (unless the history already has it),
@@ -824,6 +858,63 @@ mod tests {
         ];
 
         assert_eq!(addressed_ids(&history), Some(vec![1]));
+    }
+
+    #[test]
+    fn thread_message_the_bot_replied_to_is_answered() {
+        let bot = Id::new(BOT);
+        let question = message(1, ALICE, "q");
+        let answer = replying_to(message(2, BOT, "part 1"), &question);
+        let rest = message(3, BOT, "part 2");
+        let next = message(4, ALICE, "next");
+
+        assert!(is_answered(
+            &[rest.clone(), answer.clone(), question.clone()],
+            None,
+            bot
+        ));
+        assert!(!is_answered(
+            &[next, rest, answer, question.clone()],
+            None,
+            bot
+        ));
+        assert!(!is_answered(&[question], None, bot));
+    }
+
+    #[test]
+    fn thread_message_sent_during_the_answer_to_an_older_one_is_not_answered() {
+        let first = message(1, ALICE, "first");
+        let second = message(2, ALICE, "second");
+        let answer = replying_to(message(3, BOT, "to the first"), &first);
+
+        assert!(!is_answered(&[answer, second, first], None, Id::new(BOT)));
+    }
+
+    #[test]
+    fn starter_is_answered_once_the_bot_posted_in_the_thread() {
+        let bot = Id::new(BOT);
+        let starter = message(1, ALICE, "<@1000> q");
+        let mut notice = message(2, BOT, "");
+        notice.kind = MessageType::ChannelMessagePinned;
+
+        assert!(is_answered(&[message(2, BOT, "a")], Some(&starter), bot));
+        assert!(!is_answered(&[notice], Some(&starter), bot));
+        assert!(!is_answered(&[], Some(&starter), bot));
+        assert!(!is_answered(
+            &[message(3, ALICE, "next"), message(2, BOT, "a")],
+            Some(&starter),
+            bot
+        ));
+    }
+
+    #[test]
+    fn prompt_is_answered_once_the_bot_replied_to_it() {
+        let bot = Id::new(BOT);
+        let question = prompt(1, "alice", "question");
+        let answer = replying_to(message(2, BOT, "a"), &question);
+
+        assert!(!is_answered(std::slice::from_ref(&question), None, bot));
+        assert!(is_answered(&[answer, question], None, bot));
     }
 
     #[test]

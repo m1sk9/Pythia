@@ -128,6 +128,10 @@ async fn run_turn(
                 Some(parent) => fetch_origin(&state, bot_id, parent, channel).await,
                 None => (None, Vec::new()),
             };
+            if context::is_answered(&fetched, starter.as_ref(), bot_id) {
+                tracing::debug!("the newest message already has an answer");
+                return;
+            }
             (fetched.as_slice(), starter, preceding)
         }
     };
