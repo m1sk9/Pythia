@@ -5,7 +5,7 @@ use crate::{
     config::PythiaConfig,
     context::{self, ContextError, ContextInput},
     llm::{ChatRequest, ReasoningEffort, ServerTool, openrouter::OpenRouterClient},
-    reply,
+    permissions, reply,
     thread::{ConversationRegistry, TurnScheduler},
 };
 use jiff::tz::TimeZone;
@@ -105,6 +105,19 @@ async fn run_turn(
     let Ok(_permit) = state.semaphore.acquire().await else {
         return;
     };
+    let place = match venue {
+        Venue::Channel => Some((channel, false)),
+        Venue::Thread { parent } => parent.map(|parent| (parent, true)),
+    };
+    // Unknown permissions do not stop the turn: a wrong guess would silence
+    // the bot, and looking them up would cost requests on every turn.
+    let missing = place.and_then(|(channel, in_thread)| {
+        permissions::missing_to_answer(&state.cache, bot_id, channel, in_thread)
+    });
+    if let Some(missing) = missing.filter(|missing| !missing.is_empty()) {
+        tracing::warn!(?missing, "not answering: the bot lacks permissions here");
+        return;
+    }
     let started = Instant::now();
     let _typing = AbortOnDrop(tokio::spawn(keep_typing(Arc::clone(&state), channel)));
 
