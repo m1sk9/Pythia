@@ -4,11 +4,13 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 mod attachments;
+mod command;
 mod config;
 mod context;
 mod gateway;
 mod llm;
 mod orchestrator;
+mod permissions;
 mod reply;
 mod thread;
 
@@ -118,7 +120,12 @@ async fn main() -> anyhow::Result<()> {
         tools,
         reasoning_effort,
         cache: DefaultInMemoryCache::builder()
-            .resource_types(ResourceType::CHANNEL)
+            .resource_types(
+                ResourceType::CHANNEL
+                    | ResourceType::GUILD
+                    | ResourceType::MEMBER
+                    | ResourceType::ROLE,
+            )
             .build(),
         llm,
         config,

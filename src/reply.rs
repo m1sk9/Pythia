@@ -4,13 +4,18 @@
 
 use crate::llm::{ChatResponse, Citation, Finish, LlmError, Usage};
 use twilight_model::{
-    channel::message::{AllowedMentions, Embed},
+    channel::{
+        Message,
+        message::{AllowedMentions, Embed},
+    },
     id::{
         Id,
         marker::{ChannelMarker, MessageMarker},
     },
 };
-use twilight_util::builder::embed::{EmbedBuilder, EmbedFieldBuilder};
+use twilight_util::builder::embed::{
+    EmbedAuthorBuilder, EmbedBuilder, EmbedFieldBuilder, EmbedFooterBuilder,
+};
 
 /// Discord's limit on message content, in characters.
 pub const MESSAGE_LIMIT: usize = 2000;
@@ -29,6 +34,12 @@ const CLOSE_FENCE: &str = "\n```";
 /// reopening line can never eat a whole part.
 const MAX_REOPENED_INFO_CHARS: usize = 32;
 const ERROR_COLOR: u32 = 0xED4245;
+const PROMPT_COLOR: u32 = 0x5865F2;
+/// Marks the embed that holds a `/thread` prompt. Threads already on Discord
+/// carry this text, so changing it makes their first question unreadable.
+const PROMPT_FOOTER: &str = "Asked with /thread";
+/// Discord's limit on an embed description, in characters.
+pub const MAX_PROMPT_CHARS: u16 = 4096;
 /// Discord's limit on an embed field value.
 const MAX_FIELD_CHARS: usize = 1024;
 
@@ -251,6 +262,34 @@ fn escape_link_text(title: &str) -> String {
     escaped
 }
 
+/// The embed that keeps a `/thread` prompt in the thread, since Discord does
+/// not keep command options as messages. Read back by [`asked_prompt`].
+pub fn prompt_embed(asker: &str, prompt: &str) -> Embed {
+    EmbedBuilder::new()
+        .author(EmbedAuthorBuilder::new(asker))
+        .description(prompt)
+        .color(PROMPT_COLOR)
+        .footer(EmbedFooterBuilder::new(PROMPT_FOOTER))
+        .build()
+}
+
+/// The asker and the prompt in a message made with [`prompt_embed`]. The
+/// caller must check that the bot posted the message.
+pub fn asked_prompt(message: &Message) -> Option<(&str, &str)> {
+    // The content of an answer can be steered by users, and a link in it gets
+    // an embed written by the linked page, so neither may count as a prompt.
+    if !message.content.is_empty() {
+        return None;
+    }
+    let [embed] = message.embeds.as_slice() else {
+        return None;
+    };
+    if embed.footer.as_ref()?.text != PROMPT_FOOTER {
+        return None;
+    }
+    Some((&embed.author.as_ref()?.name, embed.description.as_deref()?))
+}
+
 /// The embed shown when a turn fails. Holds nothing that is not already
 /// visible to the provider's users: no API key, paths, or backtraces.
 pub fn error_embed(error: &LlmError) -> Embed {
@@ -313,15 +352,6 @@ pub fn error_embed(error: &LlmError) -> Embed {
         .build()
 }
 
-/// An embed for failures outside the model call, e.g. thread creation.
-pub fn notice_embed(title: &str, description: &str) -> Embed {
-    EmbedBuilder::new()
-        .title(title)
-        .description(description)
-        .color(ERROR_COLOR)
-        .build()
-}
-
 fn truncate_field(value: &str) -> String {
     if value.chars().count() <= MAX_FIELD_CHARS {
         return value.to_string();
@@ -375,6 +405,28 @@ pub async fn post_embed(
     Ok(())
 }
 
+fn prompt_payload(asker: &str, prompt: &str) -> serde_json::Result<Vec<u8>> {
+    serde_json::to_vec(&serde_json::json!({
+        "embeds": [prompt_embed(asker, prompt)],
+        "allowed_mentions": AllowedMentions::default(),
+    }))
+}
+
+/// Posts a `/thread` prompt in its thread. Mentions in it never ping anyone.
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub async fn post_prompt(
+    http: &twilight_http::Client,
+    thread: Id<ChannelMarker>,
+    asker: &str,
+    prompt: &str,
+) -> anyhow::Result<()> {
+    // Not `embeds()`: twilight 0.17 measures the total length of embeds in
+    // bytes and would reject Japanese prompts at half of Discord's limit.
+    let payload = prompt_payload(asker, prompt)?;
+    http.create_message(thread).payload_json(&payload).await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,6 +457,18 @@ mod tests {
 
     fn chars(s: &str) -> usize {
         s.chars().count()
+    }
+
+    #[test]
+    fn longest_prompt_is_posted_whole_and_pings_no_one() {
+        let prompt = "あ".repeat(usize::from(MAX_PROMPT_CHARS));
+        let body: serde_json::Value =
+            serde_json::from_slice(&prompt_payload("alice", &prompt).unwrap()).unwrap();
+
+        assert_eq!(body["embeds"][0]["author"]["name"], "alice");
+        assert_eq!(body["embeds"][0]["description"], prompt);
+        assert_eq!(body["allowed_mentions"], serde_json::json!({"parse": []}));
+        assert_eq!(body.get("content"), None);
     }
 
     #[test]

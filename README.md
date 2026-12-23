@@ -27,10 +27,14 @@ docker pull ghcr.io/m1sk9/pythia:v3.0.0
 
 ## Features
 
-- **One thread is one conversation.** Mention Pythia in a channel and it opens a thread from your message and answers there. Keep talking in the thread without mentioning it; it reads the thread history every time, so it keeps no database and survives restarts.
-- **Joins existing threads.** Mention Pythia in any thread and it answers there too, and keeps answering without further mentions.
-- **Stays out of side conversations.** In a thread, a message that replies to another person is left to that person; reply to Pythia's message, post without replying, or mention it to get an answer.
-- **One answer at a time per thread.** Messages sent while Pythia is answering are covered together by its next answer.
+- **Answers where you ask.** Start a message with a mention of Pythia in a channel, or reply to one of its messages, and it replies right there. A mention later in a message is left alone. It reads the recent channel messages every time, so it keeps no database and survives restarts.
+- **Moves long conversations into a thread.** Run `/thread` in a channel and Pythia starts a thread from its latest answer. The conversation so far carries over, and you can keep talking there without mentioning it.
+- **Starts a new conversation in a thread.** Run `/thread` with the `prompt` option (up to 4096 characters) and Pythia opens a thread, shows your question there under your name, and answers it. The channel's messages are not carried over.
+- **Respects who may create threads.** `/thread` needs Create Public Threads from the person who runs it, and Send Messages in Threads as well with a prompt.
+- **Joins existing threads.** Start a message with a mention of Pythia in any thread and it answers there too, and keeps answering without further mentions.
+- **Stays out of side conversations.** In a thread, a message that replies to another person is left to that person; reply to Pythia's message, post without replying, or start with a mention of it to get an answer.
+- **One answer at a time per channel or thread.** Messages sent while Pythia is answering are covered together by its next answer, which in a channel replies to the newest message addressed to it.
+- **Knows what you reply to.** When you reply to an older message, its author and the start of its text are sent along, so the answer is about that message.
 - **Reads screenshots.** With a model that accepts images, recent PNG / JPEG / WebP / GIF attachments are sent along with the text. Images are downscaled to `attachments.max_image_edge` px on the longest side before they are sent, so large screenshots still fit and cost fewer tokens.
 - **Allow-listed servers only.** Pythia answers only in the guilds listed in `discord.allowed_guilds`.
 - **Powered by [OpenRouter](https://openrouter.ai/).** Any chat model on OpenRouter can be used.
@@ -54,11 +58,12 @@ Planned for v3.x:
 
 1. Create an application and a bot in the [Discord Developer Portal](https://discord.com/developers/applications).
 2. Under **Bot**, enable the **Message Content Intent** (privileged).
-3. Invite the bot with these permissions:
+3. Invite the bot with the `bot` and `applications.commands` scopes (the latter is needed for `/thread`) and these permissions:
    - View Channels
    - Send Messages
    - Send Messages in Threads
    - Create Public Threads
+   - Embed Links (for the question of `/thread` with a prompt, and for error messages)
    - Read Message History
 4. Create an [OpenRouter API key](https://openrouter.ai/settings/keys).
 
@@ -115,12 +120,13 @@ The image is built on distroless and is published for `linux/amd64` and `linux/a
 - **Bounded usage.** At most `limits.max_concurrent` answers are generated at once, each conversation is trimmed to `context.max_chars` characters (newest messages win), and each answer is capped at `llm.max_output_tokens` tokens and `response.max_parts` messages.
 - **Images are opt-out.** Set `attachments.images = false` to send only text. Images are also disabled automatically when the model does not accept them.
 - **Images are bounded.** Attachments over `attachments.max_download_bytes` are never downloaded, every image is downscaled to `attachments.max_image_edge` px on the longest side, and anything whose base64 is still over `attachments.max_image_bytes` after that is left out with a note.
+- **Recent channel messages are sent to the model.** When Pythia answers in a channel, up to `context.max_messages` recent messages go along as context, including ones not addressed to it.
 - **Other bots are ignored**, as are locked threads and system messages.
 
 ## Not supported
 
 - Direct messages
-- Slash commands
+- Slash commands other than `/thread`
 - Image generation
 - Streaming answers (an answer is posted once it is complete)
 

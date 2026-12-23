@@ -33,7 +33,7 @@ max_retries = 2
 # reasoning_effort = "medium"
 
 [context]
-## Thread messages fetched per turn (Discord allows at most 100 per request).
+## Messages fetched per turn from the channel or thread (Discord allows at most 100 per request).
 max_messages = 100
 ## Character budget for the whole context; newest messages win.
 max_chars = 32000
@@ -70,7 +70,7 @@ web_search = false
 ## Engine-specific, passed through as written. Parallel defaults to "basic"
 ## ($0.005); "fast" or "turbo" cost $0.001 per search.
 # web_search_mode = "fast"
-## Reads URLs, e.g. ones pasted in the thread.
+## Reads URLs, e.g. ones pasted in the conversation.
 web_fetch = false
 ## "auto" (default), "native", "exa", "openrouter" (free), "firecrawl", or "parallel".
 # web_fetch_engine = "openrouter"
@@ -78,11 +78,11 @@ web_fetch = false
 datetime = false
 
 [thread]
-## Used in thread names: "{display name} · {YYYY-MM-DD HH:mm}"
+## Used in the names of threads made by /thread: "{display name} · {YYYY-MM-DD HH:mm}"
 timezone = "Asia/Tokyo"
 
 [limits]
-## Concurrent generations across all threads.
+## Concurrent generations across all channels and threads.
 max_concurrent = 4
 
 [log]

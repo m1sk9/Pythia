@@ -76,6 +76,11 @@ impl TurnScheduler {
         }
     }
 
+    /// Whether a turn is running, so that an answer may be only partly posted.
+    pub fn is_busy(&self, thread: Id<ChannelMarker>) -> bool {
+        self.lock().contains_key(&thread)
+    }
+
     /// Called when a turn ends. Returns `true` when another turn must run
     /// because triggers arrived meanwhile; otherwise the thread becomes idle.
     pub fn finish(&self, thread: Id<ChannelMarker>) -> bool {
@@ -162,6 +167,23 @@ mod tests {
         assert!(scheduler.finish(thread), "another turn");
         assert!(!scheduler.finish(thread), "idle afterwards");
         assert!(scheduler.try_start(thread));
+    }
+
+    #[test]
+    fn channel_is_busy_until_its_last_turn_ends() {
+        let scheduler = TurnScheduler::default();
+        let channel = Id::new(1);
+        assert!(!scheduler.is_busy(channel));
+
+        scheduler.try_start(channel);
+        scheduler.try_start(channel);
+        assert!(scheduler.is_busy(channel));
+        assert!(!scheduler.is_busy(Id::new(2)));
+
+        scheduler.finish(channel);
+        assert!(scheduler.is_busy(channel));
+        scheduler.finish(channel);
+        assert!(!scheduler.is_busy(channel));
     }
 
     #[test]

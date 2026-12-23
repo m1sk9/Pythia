@@ -5,7 +5,7 @@ use crate::{
     config::PythiaConfig,
     context::{self, ContextError, ContextInput},
     llm::{ChatRequest, ReasoningEffort, ServerTool, openrouter::OpenRouterClient},
-    reply,
+    permissions, reply,
     thread::{ConversationRegistry, TurnScheduler},
 };
 use jiff::tz::TimeZone;
@@ -20,7 +20,7 @@ use twilight_model::{
     channel::Message,
     id::{
         Id,
-        marker::{ChannelMarker, UserMarker},
+        marker::{ChannelMarker, MessageMarker, UserMarker},
     },
 };
 
@@ -43,34 +43,43 @@ pub struct AppState {
     pub timezone: TimeZone,
     pub registry: ConversationRegistry,
     pub scheduler: TurnScheduler,
-    /// Bounds concurrent turns across all threads (`limits.max_concurrent`).
+    /// Bounds concurrent turns across all channels and threads (`limits.max_concurrent`).
     pub semaphore: Semaphore,
 }
 
-/// Starts answering in `thread` unless a turn is already running there, in
+/// Where a turn takes place, which decides what it reads.
+#[derive(Debug, Clone, Copy)]
+pub enum Venue {
+    /// A plain channel: answers the newest message addressed to the bot.
+    Channel,
+    /// A thread: every message belongs to the conversation.
+    Thread { parent: Option<Id<ChannelMarker>> },
+}
+
+/// Starts answering in `channel` unless a turn is already running there, in
 /// which case that turn is followed by one more covering the new messages.
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub fn schedule_turns(
     state: Arc<AppState>,
     bot_id: Id<UserMarker>,
-    thread: Id<ChannelMarker>,
-    parent: Option<Id<ChannelMarker>>,
+    channel: Id<ChannelMarker>,
+    venue: Venue,
 ) {
-    if !state.scheduler.try_start(thread) {
+    if !state.scheduler.try_start(channel) {
         return;
     }
     tokio::spawn(async move {
         loop {
-            // A separate task so that a panicking turn cannot leave the thread
+            // A separate task so that a panicking turn cannot leave the channel
             // marked busy forever.
             let turn = tokio::spawn(
-                run_turn(Arc::clone(&state), bot_id, thread, parent)
-                    .instrument(tracing::info_span!("turn", thread_id = %thread)),
+                run_turn(Arc::clone(&state), bot_id, channel, venue)
+                    .instrument(tracing::info_span!("turn", channel_id = %channel)),
             );
             if let Err(error) = turn.await {
-                tracing::error!(%error, thread_id = %thread, "turn task failed");
+                tracing::error!(%error, channel_id = %channel, "turn task failed");
             }
-            if !state.scheduler.finish(thread) {
+            if !state.scheduler.finish(channel) {
                 break;
             }
         }
@@ -90,31 +99,58 @@ impl Drop for AbortOnDrop {
 async fn run_turn(
     state: Arc<AppState>,
     bot_id: Id<UserMarker>,
-    thread: Id<ChannelMarker>,
-    parent: Option<Id<ChannelMarker>>,
+    channel: Id<ChannelMarker>,
+    venue: Venue,
 ) {
     let Ok(_permit) = state.semaphore.acquire().await else {
         return;
     };
+    let place = match venue {
+        Venue::Channel => Some((channel, false)),
+        Venue::Thread { parent } => parent.map(|parent| (parent, true)),
+    };
+    // Unknown permissions do not stop the turn: a wrong guess would silence
+    // the bot, and looking them up would cost requests on every turn.
+    let missing = place.and_then(|(channel, in_thread)| {
+        permissions::missing_to_answer(&state.cache, bot_id, channel, in_thread)
+    });
+    if let Some(missing) = missing.filter(|missing| !missing.is_empty()) {
+        tracing::warn!(?missing, "not answering: the bot lacks permissions here");
+        return;
+    }
     let started = Instant::now();
-    let _typing = AbortOnDrop(tokio::spawn(keep_typing(Arc::clone(&state), thread)));
+    let _typing = AbortOnDrop(tokio::spawn(keep_typing(Arc::clone(&state), channel)));
 
-    let history = match fetch_history(&state, thread).await {
+    let fetched = match fetch_history(&state, channel, None).await {
         Ok(history) => history,
         Err(error) => {
-            tracing::error!(
-                error = format!("{error:#}"),
-                "failed to fetch thread history"
-            );
+            tracing::error!(error = format!("{error:#}"), "failed to fetch history");
             return;
         }
     };
-    let starter = match parent {
-        Some(parent) => fetch_starter(&state, parent, thread).await,
-        None => None,
+    let (history, starter, preceding) = match venue {
+        Venue::Channel => {
+            let Some(history) = context::addressed_history(&fetched, bot_id) else {
+                tracing::debug!("no unanswered message addressed to the bot");
+                return;
+            };
+            (history, None, Vec::new())
+        }
+        Venue::Thread { parent } => {
+            let (starter, preceding) = match parent {
+                Some(parent) => fetch_origin(&state, bot_id, parent, channel).await,
+                None => (None, Vec::new()),
+            };
+            if context::is_answered(&fetched, starter.as_ref(), bot_id) {
+                tracing::debug!("the newest message already has an answer");
+                return;
+            }
+            (fetched.as_slice(), starter, preceding)
+        }
     };
 
-    let user_messages = context::user_messages_newest_first(&history, starter.as_ref(), bot_id);
+    let user_messages =
+        context::user_messages_newest_first(history, starter.as_ref(), &preceding, bot_id);
     let plan = attachments::select_images(&user_messages, &state.images);
     let images = attachments::fetch_images(&state.web, &plan, &state.images).await;
     tracing::debug!(
@@ -128,8 +164,9 @@ async fn run_turn(
     );
 
     let built = match context::build_context(ContextInput {
-        history_newest_first: &history,
+        history_newest_first: history,
         starter: starter.as_ref(),
+        preceding_newest_first: &preceding,
         bot_id,
         max_chars: state.config.context.max_chars,
         images: &images,
@@ -141,9 +178,9 @@ async fn run_turn(
         }
     };
 
-    // The starter message lives in the parent channel, and a reply cannot
+    // A thread's starter message lives in the parent channel, and a reply cannot
     // point to another channel.
-    let reply_to = Some(built.reply_to).filter(|&id| id != thread.cast());
+    let reply_to = Some(built.reply_to).filter(|&id| id != channel.cast());
     let request = ChatRequest {
         messages: built.messages,
         max_output_tokens: state.config.llm.max_output_tokens,
@@ -167,7 +204,7 @@ async fn run_turn(
                 "answered"
             );
             let parts = reply::answer_parts(&response, state.config.response.max_parts);
-            reply::post_answer(&state.http, thread, reply_to, &parts).await
+            reply::post_answer(&state.http, channel, reply_to, &parts).await
         }
         Err(error) => {
             let details = error.details();
@@ -182,7 +219,7 @@ async fn run_turn(
                 "turn failed"
             );
             let embed = reply::error_embed(&error);
-            reply::post_embed(&state.http, thread, reply_to, embed).await
+            reply::post_embed(&state.http, channel, reply_to, embed).await
         }
     };
     if let Err(error) = posted {
@@ -191,28 +228,57 @@ async fn run_turn(
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
-async fn keep_typing(state: Arc<AppState>, thread: Id<ChannelMarker>) {
+async fn keep_typing(state: Arc<AppState>, channel: Id<ChannelMarker>) {
     let mut interval = tokio::time::interval(TYPING_INTERVAL);
     loop {
         interval.tick().await;
-        if let Err(error) = state.http.create_typing_trigger(thread).await {
+        if let Err(error) = state.http.create_typing_trigger(channel).await {
             tracing::debug!(%error, "failed to trigger typing indicator");
         }
     }
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
-async fn fetch_history(
+pub async fn fetch_history(
     state: &AppState,
-    thread: Id<ChannelMarker>,
+    channel: Id<ChannelMarker>,
+    before: Option<Id<MessageMarker>>,
 ) -> anyhow::Result<Vec<Message>> {
-    Ok(state
-        .http
-        .channel_messages(thread)
-        .limit(u16::from(state.config.context.max_messages))
-        .await?
-        .models()
-        .await?)
+    let request = state.http.channel_messages(channel);
+    let limit = u16::from(state.config.context.max_messages);
+    let response = match before {
+        Some(before) => request.before(before).limit(limit).await?,
+        None => request.limit(limit).await?,
+    };
+    Ok(response.models().await?)
+}
+
+/// The starter message and, when the bot posted it, the parent-channel
+/// messages before it, so that a thread split off from an answer keeps the
+/// conversation that led to it.
+#[cfg_attr(coverage_nightly, coverage(off))]
+async fn fetch_origin(
+    state: &AppState,
+    bot_id: Id<UserMarker>,
+    parent: Id<ChannelMarker>,
+    thread: Id<ChannelMarker>,
+) -> (Option<Message>, Vec<Message>) {
+    let Some(starter) = fetch_starter(state, parent, thread).await else {
+        return (None, Vec::new());
+    };
+    if !context::is_split_off(&starter, bot_id) {
+        return (Some(starter), Vec::new());
+    }
+    let preceding = fetch_history(state, parent, Some(starter.id))
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(
+                error = format!("{error:#}"),
+                "failed to fetch the history before the starter message"
+            );
+            Vec::new()
+        });
+    (Some(starter), preceding)
 }
 
 /// The message a thread was started from shares the thread's id. Threads not
