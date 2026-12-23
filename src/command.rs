@@ -5,6 +5,7 @@
 use crate::{
     context::strip_mentions,
     orchestrator::{self, AppState, Venue},
+    permissions,
     reply::{self, MAX_PROMPT_CHARS},
     thread::thread_name,
 };
@@ -22,6 +23,7 @@ use twilight_model::{
         Channel, ChannelType, Message,
         message::{MessageFlags, MessageType},
     },
+    guild::Permissions,
     http::interaction::{InteractionResponse, InteractionResponseType},
     id::{
         Id,
@@ -69,6 +71,8 @@ enum Outcome {
     PromptNotPosted(Id<ChannelMarker>),
     GuildNotAllowed,
     InsideThread,
+    /// The invoking user lacks these permissions.
+    UserLacks(Permissions),
     EmptyPrompt,
     NoAnswer,
     MissingPermission,
@@ -100,6 +104,10 @@ impl Outcome {
             Self::InsideThread => {
                 "This is already a thread. Use `/thread` in a channel.".to_string()
             }
+            Self::UserLacks(missing) => format!(
+                "You are not allowed to do that here. You need these permissions in this channel: {}.",
+                permissions::names(missing)
+            ),
             Self::EmptyPrompt => {
                 "The prompt is empty. Write a question, or leave `prompt` out to continue from the latest answer."
                     .to_string()
@@ -179,7 +187,23 @@ fn plan(
     {
         return Err(Outcome::InsideThread);
     }
-    request(command, bot_id)
+    let request = request(command, bot_id)?;
+
+    // The bot creates the thread, so Discord only checks the bot's permissions.
+    let mut required = Permissions::CREATE_PUBLIC_THREADS;
+    if matches!(request, Request::Ask(_)) {
+        required |= Permissions::SEND_MESSAGES_IN_THREADS;
+    }
+    let granted = interaction
+        .member
+        .as_ref()
+        .and_then(|member| member.permissions)
+        .unwrap_or(Permissions::empty());
+    let missing = permissions::missing(granted, required);
+    if !missing.is_empty() {
+        return Err(Outcome::UserLacks(missing));
+    }
+    Ok(request)
 }
 
 /// The request in the command's options. Mentions of the bot are removed from
@@ -428,7 +452,7 @@ mod tests {
                 "deaf": false,
                 "mute": false,
                 "flags": 0,
-                "permissions": "0",
+                "permissions": Permissions::all().bits().to_string(),
             },
         }))
         .unwrap()
@@ -512,6 +536,34 @@ mod tests {
             plan(&direct, &command, Id::new(BOT), &[GUILD]),
             Err(Outcome::GuildNotAllowed)
         );
+    }
+
+    fn plan_with(
+        command: &CommandData,
+        user: Permissions,
+        bot: Option<Permissions>,
+    ) -> Result<Request, Outcome> {
+        let mut interaction = interaction(None, None);
+        interaction.member.as_mut().unwrap().permissions = Some(user);
+        interaction.app_permissions = bot;
+        plan(&interaction, command, Id::new(BOT), &[GUILD])
+    }
+
+    #[test]
+    fn users_need_the_permissions_to_do_it_themselves() {
+        let create = Permissions::CREATE_PUBLIC_THREADS;
+        let send = Permissions::SEND_MESSAGES_IN_THREADS;
+        let split = command_with(json!([]));
+        let ask = with_prompt("question");
+
+        assert_eq!(
+            plan_with(&split, Permissions::empty(), None),
+            Err(Outcome::UserLacks(create))
+        );
+        assert_eq!(plan_with(&split, create, None), Ok(Request::SplitOff));
+        assert_eq!(plan_with(&ask, create, None), Err(Outcome::UserLacks(send)));
+        assert!(plan_with(&ask, create | send, None).is_ok());
+        assert!(plan_with(&ask, Permissions::ADMINISTRATOR, None).is_ok());
     }
 
     #[test]
@@ -631,6 +683,11 @@ mod tests {
     fn failures_say_what_went_wrong() {
         assert!(Outcome::InsideThread.text().contains("already a thread"));
         assert!(Outcome::GuildNotAllowed.text().contains("not enabled"));
+        assert!(
+            Outcome::UserLacks(Permissions::CREATE_PUBLIC_THREADS)
+                .text()
+                .contains("Create Public Threads")
+        );
         assert!(Outcome::EmptyPrompt.text().contains("prompt is empty"));
         assert!(Outcome::NoAnswer.text().contains("no recent answer"));
         assert!(

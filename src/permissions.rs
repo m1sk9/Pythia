@@ -30,6 +30,26 @@ pub fn missing(granted: Permissions, required: Permissions) -> Permissions {
     }
 }
 
+/// The names of `permissions` as Discord's settings show them, for the ones
+/// Pythia asks for.
+pub fn names(permissions: Permissions) -> String {
+    [
+        (Permissions::VIEW_CHANNEL, "View Channels"),
+        (Permissions::READ_MESSAGE_HISTORY, "Read Message History"),
+        (Permissions::SEND_MESSAGES, "Send Messages"),
+        (
+            Permissions::SEND_MESSAGES_IN_THREADS,
+            "Send Messages in Threads",
+        ),
+        (Permissions::CREATE_PUBLIC_THREADS, "Create Public Threads"),
+    ]
+    .into_iter()
+    .filter(|&(permission, _)| permissions.contains(permission))
+    .map(|(_, name)| name)
+    .collect::<Vec<_>>()
+    .join(", ")
+}
+
 /// What the bot lacks to answer in `channel`, or in the threads of `channel`
 /// with `in_thread`; `None` when the cache cannot tell.
 pub fn missing_to_answer(
@@ -123,6 +143,13 @@ mod tests {
         );
 
         assert_eq!(missing_in(&cache, false), Some(Permissions::SEND_MESSAGES));
+    }
+
+    #[test]
+    fn every_required_permission_has_a_name() {
+        let required = to_answer(false) | to_answer(true) | Permissions::CREATE_PUBLIC_THREADS;
+
+        assert_eq!(names(required).split(", ").count(), required.iter().count());
     }
 
     #[test]
