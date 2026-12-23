@@ -1,19 +1,25 @@
 //! The `/thread` slash command, which moves a channel conversation into a
-//! thread started from the bot's newest answer.
+//! thread started from the bot's newest answer or, given a prompt, starts a
+//! new conversation in a thread of its own.
 
 use crate::{
-    orchestrator::{self, AppState},
+    context::strip_mentions,
+    orchestrator::{self, AppState, Venue},
+    reply::{self, MAX_PROMPT_CHARS},
     thread::thread_name,
 };
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 use twilight_http::{api_error::ApiError, error::ErrorType};
 use twilight_model::{
     application::{
         command::{Command, CommandType},
-        interaction::{Interaction, InteractionContextType, InteractionData},
+        interaction::{
+            Interaction, InteractionContextType, InteractionData,
+            application_command::{CommandData, CommandOptionValue},
+        },
     },
     channel::{
-        Channel, Message,
+        Channel, ChannelType, Message,
         message::{MessageFlags, MessageType},
     },
     http::interaction::{InteractionResponse, InteractionResponseType},
@@ -23,9 +29,13 @@ use twilight_model::{
     },
     util::Timestamp,
 };
-use twilight_util::builder::{InteractionResponseDataBuilder, command::CommandBuilder};
+use twilight_util::builder::{
+    InteractionResponseDataBuilder,
+    command::{CommandBuilder, StringBuilder},
+};
 
 const THREAD_COMMAND: &str = "thread";
+const PROMPT_OPTION: &str = "prompt";
 
 // Discord's JSON error codes.
 const MISSING_ACCESS: u64 = 50001;
@@ -35,10 +45,18 @@ const THREAD_ALREADY_CREATED: u64 = 160004;
 pub fn thread_command() -> Command {
     CommandBuilder::new(
         THREAD_COMMAND,
-        "Continue the conversation in a thread from Pythia's latest answer",
+        "Continue from Pythia's latest answer in a thread, or ask something new in one",
         CommandType::ChatInput,
     )
     .contexts([InteractionContextType::Guild])
+    .option(
+        StringBuilder::new(
+            PROMPT_OPTION,
+            "Start a new conversation with this question, without the channel's messages",
+        )
+        .min_length(1)
+        .max_length(MAX_PROMPT_CHARS),
+    )
     .build()
 }
 
@@ -47,6 +65,8 @@ pub fn thread_command() -> Command {
 enum Outcome {
     Created(Id<ChannelMarker>),
     AlreadyExists(Id<ChannelMarker>),
+    /// The thread was created, but the prompt could not be posted there.
+    PromptNotPosted(Id<ChannelMarker>),
     InsideThread,
     NoAnswer,
     MissingPermission,
@@ -54,12 +74,13 @@ enum Outcome {
 }
 
 impl Outcome {
-    /// The outcome of a failed request about `answer`, by Discord's error code.
-    fn from_error_code(code: Option<u64>, answer: Id<MessageMarker>) -> Self {
-        match code {
+    /// The outcome of a failed request to create a thread, from `answer` if
+    /// given, by Discord's error code.
+    fn from_error_code(code: Option<u64>, answer: Option<Id<MessageMarker>>) -> Self {
+        match (code, answer) {
             // A thread started from a message shares the message's id.
-            Some(THREAD_ALREADY_CREATED) => Self::AlreadyExists(answer.cast()),
-            Some(MISSING_ACCESS | MISSING_PERMISSIONS) => Self::MissingPermission,
+            (Some(THREAD_ALREADY_CREATED), Some(answer)) => Self::AlreadyExists(answer.cast()),
+            (Some(MISSING_ACCESS | MISSING_PERMISSIONS), _) => Self::MissingPermission,
             _ => Self::Failed,
         }
     }
@@ -70,6 +91,9 @@ impl Outcome {
             Self::AlreadyExists(thread) => {
                 format!("The latest answer already has a thread: <#{thread}>.")
             }
+            Self::PromptNotPosted(thread) => format!(
+                "Created <#{thread}>, but could not post your prompt there. Check that Pythia can send messages in threads and embed links, and ask again in the thread."
+            ),
             Self::InsideThread => {
                 "This is already a thread. Use `/thread` in a channel.".to_string()
             }
@@ -106,6 +130,38 @@ fn invoker_name(interaction: &Interaction) -> &str {
             Some(user.global_name.as_deref().unwrap_or(&user.name))
         })
         .unwrap_or("Pythia")
+}
+
+/// The name of the invoking user without the server nickname, which the
+/// history used for later turns does not have either: the asker is then
+/// called the same in the prompt and in their messages.
+fn asker_name(interaction: &Interaction) -> &str {
+    interaction.author().map_or("Unknown user", |user| {
+        user.global_name.as_deref().unwrap_or(&user.name)
+    })
+}
+
+/// The prompt given to the command, without mentions of the bot; `None` when
+/// nothing is left to answer.
+fn prompt(command: &CommandData, bot_id: Id<UserMarker>) -> Option<String> {
+    let value = command
+        .options
+        .iter()
+        .find_map(|option| match &option.value {
+            CommandOptionValue::String(value) if option.name == PROMPT_OPTION => Some(value),
+            _ => None,
+        })?;
+    let prompt = strip_mentions(value, bot_id, &[], &HashMap::new());
+    (!prompt.is_empty()).then_some(prompt)
+}
+
+/// The kind of public thread that a channel of `parent` kind can hold.
+fn thread_kind(parent: ChannelType) -> ChannelType {
+    if parent == ChannelType::GuildAnnouncement {
+        ChannelType::AnnouncementThread
+    } else {
+        ChannelType::PublicThread
+    }
 }
 
 fn error_code(error: &twilight_http::Error) -> Option<u64> {
@@ -169,7 +225,15 @@ pub async fn handle(state: Arc<AppState>, bot_id: Id<UserMarker>, interaction: I
         return;
     }
 
-    let outcome = split_off(&state, bot_id, channel, invoker_name(&interaction)).await;
+    let invoker = invoker_name(&interaction);
+    let outcome = if channel.kind.is_thread() {
+        Outcome::InsideThread
+    } else if let Some(prompt) = prompt(command, bot_id) {
+        let asker = asker_name(&interaction);
+        ask_in_thread(&state, bot_id, channel, invoker, asker, &prompt).await
+    } else {
+        split_off(&state, bot_id, channel, invoker).await
+    };
     if let Err(error) = client
         .update_response(&interaction.token)
         .content(Some(&outcome.text()))
@@ -187,9 +251,6 @@ async fn split_off(
     channel: &Channel,
     invoker: &str,
 ) -> Outcome {
-    if channel.kind.is_thread() {
-        return Outcome::InsideThread;
-    }
     let history = match orchestrator::fetch_history(state, channel.id, None).await {
         Ok(history) => history,
         Err(error) => {
@@ -216,15 +277,62 @@ async fn split_off(
         }
         Err(error) => {
             tracing::warn!(%error, channel_id = %channel.id, "failed to create thread");
-            Outcome::from_error_code(error_code(&error), answer.id)
+            Outcome::from_error_code(error_code(&error), Some(answer.id))
         }
     }
+}
+
+/// Starts a thread that is independent of the messages in `channel`, posts the
+/// prompt there, and answers it.
+#[cfg_attr(coverage_nightly, coverage(off))]
+async fn ask_in_thread(
+    state: &Arc<AppState>,
+    bot_id: Id<UserMarker>,
+    channel: &Channel,
+    invoker: &str,
+    asker: &str,
+    prompt: &str,
+) -> Outcome {
+    let Ok(now) = Timestamp::from_micros(jiff::Timestamp::now().as_microsecond()) else {
+        return Outcome::Failed;
+    };
+    let name = thread_name(invoker, now, &state.timezone);
+    let created = match state
+        .http
+        .create_thread(channel.id, &name, thread_kind(channel.kind))
+        .await
+    {
+        Ok(response) => response.model().await,
+        Err(error) => {
+            tracing::warn!(%error, channel_id = %channel.id, "failed to create thread");
+            return Outcome::from_error_code(error_code(&error), None);
+        }
+    };
+    let thread = match created {
+        Ok(thread) => thread.id,
+        Err(error) => {
+            tracing::warn!(%error, channel_id = %channel.id, "failed to read the created thread");
+            return Outcome::Failed;
+        }
+    };
+    state.registry.set(thread, true);
+
+    if let Err(error) = reply::post_prompt(&state.http, thread, asker, prompt).await {
+        tracing::warn!(error = format!("{error:#}"), thread_id = %thread, "failed to post the prompt");
+        return Outcome::PromptNotPosted(thread);
+    }
+    let venue = Venue::Thread {
+        parent: Some(channel.id),
+    };
+    orchestrator::schedule_turns(Arc::clone(state), bot_id, thread, venue);
+    Outcome::Created(thread)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    use twilight_model::application::command::CommandOptionType;
 
     const BOT: u64 = 1000;
     const ALICE: u64 = 2000;
@@ -299,15 +407,73 @@ mod tests {
     }
 
     #[test]
-    fn thread_command_is_valid_and_takes_no_options() {
+    fn thread_command_is_valid_and_takes_an_optional_prompt() {
         let command = thread_command();
 
         assert_eq!(command.name, "thread");
-        assert!(command.options.is_empty());
+        let [option] = command.options.as_slice() else {
+            panic!("expected one option, got {:?}", command.options);
+        };
+        assert_eq!(option.name, "prompt");
+        assert_eq!(option.kind, CommandOptionType::String);
+        assert_ne!(option.required, Some(true));
+        assert_eq!(option.max_length, Some(4096));
         assert!(
             CommandBuilder::new(command.name, command.description, command.kind)
+                .option(option.clone())
                 .validate()
                 .is_ok()
+        );
+    }
+
+    fn command_with(options: serde_json::Value) -> CommandData {
+        serde_json::from_value(json!({
+            "id": "4", "name": "thread", "type": 1, "options": options,
+        }))
+        .unwrap()
+    }
+
+    fn prompt_of(value: &str) -> Option<String> {
+        prompt(
+            &command_with(json!([{"name": "prompt", "type": 3, "value": value}])),
+            Id::new(BOT),
+        )
+    }
+
+    #[test]
+    fn prompt_is_read_from_the_option_without_mentions_of_the_bot() {
+        assert_eq!(prompt_of("question").as_deref(), Some("question"));
+        assert_eq!(
+            prompt_of("<@1000> ask <@2000>").as_deref(),
+            Some("ask <@2000>")
+        );
+    }
+
+    #[test]
+    fn command_without_anything_to_answer_has_no_prompt() {
+        assert_eq!(prompt(&command_with(json!([])), Id::new(BOT)), None);
+        assert_eq!(prompt_of("  "), None);
+        assert_eq!(prompt_of("<@1000>"), None);
+    }
+
+    #[test]
+    fn asker_is_named_as_in_the_history_without_the_nickname() {
+        assert_eq!(
+            asker_name(&interaction(Some("Ali"), Some("Alice"))),
+            "Alice"
+        );
+        assert_eq!(asker_name(&interaction(Some("Ali"), None)), "alice");
+    }
+
+    #[test]
+    fn announcement_channels_get_announcement_threads() {
+        assert_eq!(
+            thread_kind(ChannelType::GuildAnnouncement),
+            ChannelType::AnnouncementThread
+        );
+        assert_eq!(
+            thread_kind(ChannelType::GuildText),
+            ChannelType::PublicThread
         );
     }
 
@@ -341,7 +507,7 @@ mod tests {
     #[test]
     fn existing_thread_is_linked_by_the_id_of_the_answer() {
         assert_eq!(
-            Outcome::from_error_code(Some(160004), Id::new(7)),
+            Outcome::from_error_code(Some(160004), Some(Id::new(7))),
             Outcome::AlreadyExists(Id::new(7))
         );
     }
@@ -350,12 +516,15 @@ mod tests {
     fn permission_errors_are_told_apart_from_other_failures() {
         for code in [50001, 50013] {
             assert_eq!(
-                Outcome::from_error_code(Some(code), Id::new(7)),
+                Outcome::from_error_code(Some(code), None),
                 Outcome::MissingPermission
             );
         }
         for code in [Some(1), None] {
-            assert_eq!(Outcome::from_error_code(code, Id::new(7)), Outcome::Failed);
+            assert_eq!(
+                Outcome::from_error_code(code, Some(Id::new(7))),
+                Outcome::Failed
+            );
         }
     }
 
@@ -363,6 +532,7 @@ mod tests {
     fn outcomes_with_a_thread_link_to_it() {
         assert!(Outcome::Created(Id::new(7)).text().contains("<#7>"));
         assert!(Outcome::AlreadyExists(Id::new(7)).text().contains("<#7>"));
+        assert!(Outcome::PromptNotPosted(Id::new(7)).text().contains("<#7>"));
     }
 
     #[test]

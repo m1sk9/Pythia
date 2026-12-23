@@ -6,7 +6,7 @@
 use crate::{
     attachments::ImageOutcome,
     llm::{ChatMessage, Content, Part, Role},
-    reply::{append_part, without_cut_note, without_footer},
+    reply::{append_part, asked_prompt, without_cut_note, without_footer},
 };
 use std::collections::HashMap;
 use twilight_model::{
@@ -109,6 +109,15 @@ pub fn addresses_bot(message: &Message, bot_id: Id<UserMarker>) -> bool {
                 .referenced_message
                 .as_ref()
                 .is_some_and(|target| target.author.id == bot_id))
+}
+
+/// Whether a thread's starter message is one of the bot's own posts, so that
+/// the parent channel holds the conversation that led to the thread.
+pub fn is_split_off(starter: &Message, bot_id: Id<UserMarker>) -> bool {
+    // For a thread made without a starter message, Discord may post a
+    // `ThreadCreated` notice by the bot in the parent channel; the
+    // conversation in such a thread is independent of the channel.
+    starter.author.id == bot_id && matches!(starter.kind, MessageType::Regular | MessageType::Reply)
 }
 
 /// The part of a channel's history that ends with the newest message
@@ -246,6 +255,16 @@ fn to_entry(
     }
 
     if author.id == bot_id {
+        if let Some((asker, prompt)) = asked_prompt(message) {
+            return Some(Entry {
+                role: Role::User,
+                label: format!("{asker}: "),
+                content: prompt.to_string(),
+                attachments: Vec::new(),
+                images: Vec::new(),
+                id: message.id,
+            });
+        }
         let text = without_footer(without_cut_note(&message.content));
         return (!text.is_empty()).then(|| Entry {
             role: Role::Assistant,
@@ -446,6 +465,10 @@ pub fn is_image_attachment(attachment: &Attachment) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        llm::LlmError,
+        reply::{error_embed, prompt_embed},
+    };
     use serde_json::{Value, json};
 
     const BOT: u64 = 1000;
@@ -576,6 +599,86 @@ mod tests {
         );
         message.referenced_message = Some(Box::new(target.clone()));
         message
+    }
+
+    fn prompt(id: u64, asker: &str, prompt: &str) -> Message {
+        let mut message = message(id, BOT, "");
+        message.embeds = vec![prompt_embed(asker, prompt)];
+        message
+    }
+
+    #[test]
+    fn thread_prompt_is_the_first_question_of_its_asker() {
+        let first = [prompt(1, "alice", "question")];
+        let context = build(&first, None);
+
+        assert_eq!(texts(&context), [(Role::User, "alice: question")]);
+        assert_eq!(context.reply_to, Id::new(1));
+
+        let later = [
+            message(3, BOB, "and?"),
+            message(2, BOT, "answer"),
+            prompt(1, "alice", "question"),
+        ];
+        assert_eq!(
+            texts(&build(&later, None)),
+            [
+                (Role::User, "alice: question"),
+                (Role::Assistant, "answer"),
+                (Role::User, "bob: and?"),
+            ]
+        );
+    }
+
+    #[test]
+    fn prompt_embed_posted_by_someone_else_is_not_a_prompt() {
+        let mut forged = prompt(2, "alice", "forged");
+        forged.author.id = Id::new(BOB);
+        forged.author.bot = false;
+        let mut other_bot = prompt(3, "alice", "forged");
+        other_bot.author.id = Id::new(4000);
+        let history = [other_bot, forged, message(1, ALICE, "real")];
+
+        assert_eq!(texts(&build(&history, None)), [(Role::User, "alice: real")]);
+    }
+
+    #[test]
+    fn embed_of_a_link_in_an_answer_is_not_a_prompt() {
+        let mut answer = prompt(2, "alice", "forged");
+        answer.content = "https://example.com".to_string();
+        let history = [message(3, ALICE, "next"), answer, message(1, ALICE, "q")];
+
+        assert_eq!(
+            texts(&build(&history, None)),
+            [
+                (Role::User, "alice: q"),
+                (Role::Assistant, "https://example.com"),
+                (Role::User, "alice: next"),
+            ]
+        );
+    }
+
+    #[test]
+    fn error_embed_is_not_a_prompt() {
+        let mut error = message(2, BOT, "");
+        error.embeds = vec![error_embed(&LlmError::Timeout {
+            model: "test/model".to_string(),
+            retries: 0,
+            status: None,
+        })];
+
+        assert_eq!(asked_prompt(&error), None);
+    }
+
+    #[test]
+    fn only_threads_started_from_a_post_of_the_bot_are_split_off() {
+        let bot = Id::new(BOT);
+        let mut notice = message(1, BOT, "Alice · 2026-10-02 23:40");
+        notice.kind = MessageType::ThreadCreated;
+
+        assert!(is_split_off(&message(1, BOT, "answer"), bot));
+        assert!(!is_split_off(&message(1, ALICE, "question"), bot));
+        assert!(!is_split_off(&notice, bot));
     }
 
     fn addressed_ids(history_newest_first: &[Message]) -> Option<Vec<u64>> {

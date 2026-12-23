@@ -29,6 +29,7 @@ docker pull ghcr.io/m1sk9/pythia:v3.0.0
 
 - **Answers where you ask.** Start a message with a mention of Pythia in a channel, or reply to one of its messages, and it replies right there. A mention later in a message is left alone. It reads the recent channel messages every time, so it keeps no database and survives restarts.
 - **Moves long conversations into a thread.** Run `/thread` in a channel and Pythia starts a thread from its latest answer. The conversation so far carries over, and you can keep talking there without mentioning it.
+- **Starts a new conversation in a thread.** Run `/thread` with the `prompt` option (up to 4096 characters) and Pythia opens a thread, shows your question there under your name, and answers it. The channel's messages are not carried over.
 - **Joins existing threads.** Start a message with a mention of Pythia in any thread and it answers there too, and keeps answering without further mentions.
 - **Stays out of side conversations.** In a thread, a message that replies to another person is left to that person; reply to Pythia's message, post without replying, or start with a mention of it to get an answer.
 - **One answer at a time per channel or thread.** Messages sent while Pythia is answering are covered together by its next answer, which in a channel replies to the newest message addressed to it.
@@ -60,6 +61,7 @@ Planned for v3.x:
    - Send Messages
    - Send Messages in Threads
    - Create Public Threads
+   - Embed Links (for the question of `/thread` with a prompt, and for error messages)
    - Read Message History
 4. Create an [OpenRouter API key](https://openrouter.ai/settings/keys).
 

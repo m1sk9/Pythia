@@ -249,7 +249,7 @@ async fn fetch_origin(
     let Some(starter) = fetch_starter(state, parent, thread).await else {
         return (None, Vec::new());
     };
-    if starter.author.id != bot_id {
+    if !context::is_split_off(&starter, bot_id) {
         return (Some(starter), Vec::new());
     }
     let preceding = fetch_history(state, parent, Some(starter.id))
