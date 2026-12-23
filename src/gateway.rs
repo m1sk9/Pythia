@@ -159,7 +159,7 @@ pub async fn run(mut shard: Shard, state: Arc<AppState>) -> anyhow::Result<()> {
                 closing = true;
             }
             item = shard.next_event(EventTypeFlags::all()) => {
-                // twilight 0.17 has no `ReceiveMessageError::is_fatal`; the stream
+                // twilight 0.18 has no `ReceiveMessageError::is_fatal`; the stream
                 // yields `None` once the shard is fatally closed, so errors are only logged.
                 let event = match item {
                     None => break,
@@ -189,7 +189,7 @@ pub async fn run(mut shard: Shard, state: Arc<AppState>) -> anyhow::Result<()> {
                     }
                     Event::MessageCreate(message) if !closing => {
                         if let Some(bot_id) = bot_user_id() {
-                            tokio::spawn(handle_message(Arc::clone(&state), bot_id, message.0));
+                            tokio::spawn(handle_message(Arc::clone(&state), bot_id, message.message));
                         }
                     }
                     // `close` does not end the stream by itself; the shard reports
