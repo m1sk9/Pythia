@@ -192,6 +192,8 @@ pub struct LlmConfig {
 pub struct ContextConfig {
     /// Messages fetched per turn from the channel or thread (Discord allows at most 100 per request).
     pub max_messages: u8,
+    /// Channel messages not addressed to Pythia sent per turn, newest first; 0 sends none.
+    pub max_surrounding_messages: usize,
     /// Character budget for the whole context.
     pub max_chars: usize,
 }
@@ -200,6 +202,7 @@ impl Default for ContextConfig {
     fn default() -> Self {
         Self {
             max_messages: 100,
+            max_surrounding_messages: 20,
             max_chars: 32000,
         }
     }
@@ -548,6 +551,7 @@ mod tests {
         assert_eq!(config.llm.max_retries, 2);
         assert_eq!(config.llm.reasoning_effort, None);
         assert_eq!(config.context.max_messages, 100);
+        assert_eq!(config.context.max_surrounding_messages, 20);
         assert_eq!(config.context.max_chars, 32000);
         assert_eq!(config.response.max_parts, 5);
         assert!(config.attachments.images);
@@ -581,6 +585,7 @@ mod tests {
         assert_eq!(config.llm.max_retries, 2);
         assert_eq!(config.llm.reasoning_effort, None);
         assert_eq!(config.context.max_messages, 100);
+        assert_eq!(config.context.max_surrounding_messages, 20);
         assert_eq!(config.context.max_chars, 32000);
         assert_eq!(config.response.max_parts, 5);
         assert!(config.attachments.images);
@@ -669,6 +674,13 @@ mod tests {
             let msg = validation_message(toml.parse());
             assert!(msg.contains("context.max_messages"), "{msg}");
         }
+    }
+
+    #[test]
+    fn surrounding_messages_can_be_turned_off() {
+        let toml = "[llm]\nmodel = \"x\"\n[context]\nmax_surrounding_messages = 0";
+        let config: PythiaConfig = toml.parse().unwrap();
+        assert_eq!(config.context.max_surrounding_messages, 0);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use crate::{
     attachments::{self, ImagePolicy},
     config::PythiaConfig,
-    context::{self, ContextError, ContextInput},
+    context::{self, ContextError, ContextInput, Conversation},
     llm::{ChatRequest, ReasoningEffort, ServerTool, openrouter::OpenRouterClient},
     permissions, reply,
     thread::{ConversationRegistry, TurnScheduler},
@@ -128,29 +128,45 @@ async fn run_turn(
             return;
         }
     };
-    let (history, starter, preceding) = match venue {
+    let origin;
+    let (history, starter, channel_messages) = match venue {
         Venue::Channel => {
-            let Some(history) = context::addressed_history(&fetched, bot_id) else {
+            let Some((question, before)) = context::addressed_history(&fetched, bot_id) else {
                 tracing::debug!("no unanswered message addressed to the bot");
                 return;
             };
-            (history, None, Vec::new())
+            (std::slice::from_ref(question), None, before)
         }
         Venue::Thread { parent } => {
-            let (starter, preceding) = match parent {
+            origin = match parent {
                 Some(parent) => fetch_origin(&state, bot_id, parent, channel).await,
                 None => (None, Vec::new()),
             };
+            let (starter, preceding) = &origin;
             if context::is_answered(&fetched, starter.as_ref(), bot_id) {
                 tracing::debug!("the newest message already has an answer");
                 return;
             }
-            (fetched.as_slice(), starter, preceding)
+            (fetched.as_slice(), starter.as_ref(), preceding.as_slice())
         }
     };
 
-    let user_messages =
-        context::user_messages_newest_first(history, starter.as_ref(), &preceding, bot_id);
+    let conversation = match Conversation::select(ContextInput {
+        history_newest_first: history,
+        starter,
+        channel_newest_first: channel_messages,
+        bot_id,
+        max_surrounding_messages: state.config.context.max_surrounding_messages,
+        max_chars: state.config.context.max_chars,
+    }) {
+        Ok(conversation) => conversation,
+        Err(ContextError::NoUserMessage) => {
+            tracing::debug!("no user message to answer");
+            return;
+        }
+    };
+
+    let user_messages = conversation.user_messages_newest_first();
     let plan = attachments::select_images(&user_messages, &state.images);
     let images = attachments::fetch_images(&state.web, &plan, &state.images).await;
     tracing::debug!(
@@ -163,20 +179,7 @@ async fn run_turn(
         "images"
     );
 
-    let built = match context::build_context(ContextInput {
-        history_newest_first: history,
-        starter: starter.as_ref(),
-        preceding_newest_first: &preceding,
-        bot_id,
-        max_chars: state.config.context.max_chars,
-        images: &images,
-    }) {
-        Ok(built) => built,
-        Err(ContextError::NoUserMessage) => {
-            tracing::debug!("no user message to answer");
-            return;
-        }
-    };
+    let built = conversation.into_context(&images);
 
     // A thread's starter message lives in the parent channel, and a reply cannot
     // point to another channel.

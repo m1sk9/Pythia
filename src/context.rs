@@ -26,21 +26,24 @@ const TRUNCATION_MARKER: &str = " …(truncated)";
 const IMAGE_MIME_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 const IMAGE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "webp", "gif"];
 
-/// What [`build_context`] reads.
+/// What [`Conversation::select`] reads.
 pub struct ContextInput<'a> {
-    /// Messages of the channel or thread as returned by Discord, newest first.
+    /// The conversation being answered, newest first: the messages of a
+    /// thread as returned by Discord, or the one message to answer in a channel.
     pub history_newest_first: &'a [Message],
     /// The parent-channel message the thread was started from, if any.
     pub starter: Option<&'a Message>,
-    /// Parent-channel messages older than the starter, newest first; empty
-    /// unless the thread was split off from one of the bot's answers.
-    pub preceding_newest_first: &'a [Message],
+    /// Channel messages older than all of the above, newest first. Only these
+    /// can be surrounding messages; empty for a thread that was not split off
+    /// from one of the bot's answers.
+    pub channel_newest_first: &'a [Message],
     pub bot_id: Id<UserMarker>,
-    /// Character budget for all messages; the system prompt and images do not count.
+    /// How many of the newest surrounding messages are kept: user messages
+    /// in the channel that do not address the bot.
+    pub max_surrounding_messages: usize,
+    /// Character budget for all messages; the system prompt, images, and
+    /// notes about images that could not be sent do not count.
     pub max_chars: usize,
-    /// Downloaded or rejected images; image attachments without an entry
-    /// are rendered as plain placeholders.
-    pub images: &'a HashMap<Id<AttachmentMarker>, ImageOutcome>,
 }
 
 /// The conversation to send, oldest first, and the message to reply to.
@@ -57,8 +60,8 @@ pub enum ContextError {
     NoUserMessage,
 }
 
-/// A message after filtering, before trimming.
-struct Entry {
+/// A user message, or an answer of the bot joined from its posts.
+struct Entry<'a> {
     role: Role,
     /// `"{display_name}: "` on user messages, after a [`reply_line`] if any;
     /// the bot's own answers have none.
@@ -66,11 +69,25 @@ struct Entry {
     content: String,
     /// `[image: …]` / `[attachment: …]` lines, rendered after the content.
     attachments: Vec<String>,
-    images: Vec<Part>,
-    id: Id<MessageMarker>,
+    /// The first message of the entry.
+    message: &'a Message,
+    /// The posts that make up the message or its last answer.
+    posts: Vec<Id<MessageMarker>>,
+    /// The message this one replies to and its [`reply_line`].
+    reply: Option<(Id<MessageMarker>, String)>,
+    /// Whether this is a channel message that has nothing to do with the bot.
+    surrounding: bool,
 }
 
-impl Entry {
+impl Entry<'_> {
+    /// The line naming the message replied to, unless that is what comes
+    /// right before this entry.
+    fn reply_line_after(&self, previous: Option<&Entry<'_>>) -> Option<&str> {
+        let (target, line) = self.reply.as_ref()?;
+        let follows_target = previous.is_some_and(|previous| previous.posts.contains(target));
+        (!follows_target).then_some(line.as_str())
+    }
+
     /// The label and the content, followed by one line per attachment.
     fn text(&self) -> String {
         let body: Vec<&str> = (!self.content.is_empty())
@@ -129,25 +146,26 @@ pub fn is_split_off(starter: &Message, bot_id: Id<UserMarker>) -> bool {
     starter.author.id == bot_id && matches!(starter.kind, MessageType::Regular | MessageType::Reply)
 }
 
-/// The part of a channel's history that ends with the newest message
-/// addressed to the bot, or `None` when there is none or the bot has already
-/// replied to it.
+/// The newest message in a channel addressed to the bot and the messages
+/// before it, newest first, or `None` when there is no such message or the bot
+/// has already replied to it.
 pub fn addressed_history(
     history_newest_first: &[Message],
     bot_id: Id<UserMarker>,
-) -> Option<&[Message]> {
+) -> Option<(&Message, &[Message])> {
     // A bare mention is skipped: it would be dropped from the context, and an
     // unrelated older message would be answered in its place.
     let target = history_newest_first
         .iter()
         .position(|message| asks_bot(message, bot_id))?;
     let (newer, addressed) = history_newest_first.split_at(target);
+    let (question, before) = addressed.split_first()?;
     // Errors count as replies here: a bare mention does not start a turn in a
     // channel, so only a turn scheduled before the error could get this far.
     let answered = newer
         .iter()
-        .any(|message| is_reply_by_bot(message, addressed[0].id, bot_id));
-    (!answered).then_some(addressed)
+        .any(|message| is_reply_by_bot(message, question.id, bot_id));
+    (!answered).then_some((question, before))
 }
 
 /// Whether the newest user message of a thread already has the bot's answer.
@@ -201,119 +219,165 @@ fn is_reply_by_bot(message: &Message, target: Id<MessageMarker>, bot_id: Id<User
             .is_some_and(|reference| reference.message_id == Some(target))
 }
 
-/// The preceding messages, the starter (unless the history already has it),
+/// The channel messages, the starter (unless the history already has it),
 /// and the history, oldest first.
 fn chronological<'a>(
     history_newest_first: &'a [Message],
     starter: Option<&'a Message>,
-    preceding_newest_first: &'a [Message],
+    channel_newest_first: &'a [Message],
 ) -> impl Iterator<Item = &'a Message> + Clone {
     let starter = starter.filter(|starter| history_newest_first.iter().all(|m| m.id != starter.id));
-    preceding_newest_first
+    channel_newest_first
         .iter()
         .rev()
         .chain(starter)
         .chain(history_newest_first.iter().rev())
 }
 
-/// Whether [`build_context`] keeps the message as a user message.
+/// Whether the message is sent as a user message when it is selected.
 fn is_user_entry(message: &Message, bot_id: Id<UserMarker>) -> bool {
-    to_entry(message, bot_id, &HashMap::new(), &HashMap::new())
-        .is_some_and(|entry| entry.role == Role::User)
+    to_entry(message, bot_id, &HashMap::new()).is_some_and(|entry| entry.role == Role::User)
 }
 
-/// The user messages that [`build_context`] keeps, newest first, before
-/// trimming. Images are selected from these.
-pub fn user_messages_newest_first<'a>(
-    history_newest_first: &'a [Message],
-    starter: Option<&'a Message>,
-    preceding_newest_first: &'a [Message],
-    bot_id: Id<UserMarker>,
-) -> Vec<&'a Message> {
-    let mut messages: Vec<_> = chronological(history_newest_first, starter, preceding_newest_first)
-        .filter(|message| is_user_entry(message, bot_id))
-        .collect();
-    messages.reverse();
-    messages
+/// The messages to send, selected before any image is downloaded so that
+/// nothing is fetched for a message that is left out.
+pub struct Conversation<'a> {
+    /// Oldest first; starts and ends with a user message.
+    entries: Vec<Entry<'a>>,
+    reply_to: Id<MessageMarker>,
 }
 
-/// Builds the chat messages for one turn.
-pub fn build_context(input: ContextInput<'_>) -> Result<BuiltContext, ContextError> {
+impl<'a> Conversation<'a> {
+    /// Selects the messages for one turn.
+    pub fn select(input: ContextInput<'a>) -> Result<Self, ContextError> {
+        let mut entries = to_entries(&input);
+        let newest_user = entries
+            .iter()
+            .rposition(|entry| entry.role == Role::User)
+            .ok_or(ContextError::NoUserMessage)?;
+        let reply_to = entries[newest_user].message.id;
+        // Channel messages were answered there already, or are not addressed
+        // to the bot; they are only background.
+        if input
+            .channel_newest_first
+            .iter()
+            .any(|message| message.id == reply_to)
+        {
+            return Err(ContextError::NoUserMessage);
+        }
+        entries.truncate(newest_user + 1);
+
+        let surrounding = entries.iter().filter(|entry| entry.surrounding).count();
+        let mut excess = surrounding.saturating_sub(input.max_surrounding_messages);
+        entries.retain(|entry| {
+            let dropped = entry.surrounding && excess > 0;
+            excess -= usize::from(dropped);
+            !dropped
+        });
+
+        Ok(Self {
+            entries: trim_to_budget(entries, input.max_chars),
+            reply_to,
+        })
+    }
+
+    /// The selected user messages, newest first. Images are selected from these.
+    pub fn user_messages_newest_first(&self) -> Vec<&'a Message> {
+        self.entries
+            .iter()
+            .rev()
+            .filter(|entry| entry.role == Role::User)
+            .map(|entry| entry.message)
+            .collect()
+    }
+
+    /// Renders the chat messages with the downloaded or rejected images; image
+    /// attachments without an outcome stay plain placeholders.
+    pub fn into_context(
+        self,
+        images: &HashMap<Id<AttachmentMarker>, ImageOutcome>,
+    ) -> BuiltContext {
+        let messages = self
+            .entries
+            .into_iter()
+            .map(|mut entry| {
+                let mut parts = Vec::new();
+                if entry.role == Role::User {
+                    entry.attachments.clear();
+                    for attachment in &entry.message.attachments {
+                        let outcome = images.get(&attachment.id);
+                        entry.attachments.push(attachment_line(attachment, outcome));
+                        if let Some(ImageOutcome::Fetched { mime, base64 }) = outcome {
+                            parts.push(Part::ImageDataUrl {
+                                mime: (*mime).to_string(),
+                                base64: base64.clone(),
+                            });
+                        }
+                    }
+                }
+                ChatMessage {
+                    role: entry.role,
+                    content: if parts.is_empty() {
+                        Content::Text(entry.text())
+                    } else {
+                        parts.insert(0, Part::Text(entry.text()));
+                        Content::Parts(parts)
+                    },
+                }
+            })
+            .collect();
+        BuiltContext {
+            messages,
+            reply_to: self.reply_to,
+        }
+    }
+}
+
+/// Every message that can be sent, oldest first, with the posts of an answer
+/// joined.
+fn to_entries<'a>(input: &ContextInput<'a>) -> Vec<Entry<'a>> {
+    let bot_id = input.bot_id;
     let chronological = chronological(
         input.history_newest_first,
         input.starter,
-        input.preceding_newest_first,
+        input.channel_newest_first,
     );
     let speakers: HashMap<_, _> = chronological
         .clone()
         .map(|message| (message.author.id, display_name(message)))
         .collect();
 
-    let mut entries: Vec<Entry> = Vec::new();
-    // The posts that make up the message or answer right before this one.
-    let mut previous: Vec<Id<MessageMarker>> = Vec::new();
-    for message in chronological {
-        let Some(mut entry) = to_entry(message, input.bot_id, &speakers, input.images) else {
+    // Posts are joined before any message is left out: afterwards, two
+    // answers with a dropped message between them would look like one.
+    let mut entries: Vec<Entry<'a>> = Vec::new();
+    for (i, message) in chronological.enumerate() {
+        let Some(mut entry) = to_entry(message, bot_id, &speakers) else {
             continue;
         };
+        if let Some(last) = entries.last_mut()
+            && last.role == Role::Assistant
+            && entry.role == Role::Assistant
+        {
+            append_part(&mut last.content, &entry.content);
+            // Only the first part of an answer is posted as a reply.
+            if message.reference.is_some() {
+                last.posts.clear();
+            }
+            last.posts.push(message.id);
+            continue;
+        }
         if entry.role == Role::User
             && message.kind == MessageType::Reply
             && let Some(target) = &message.referenced_message
-            && !previous.contains(&target.id)
         {
-            let line = reply_line(target, input.bot_id, &speakers);
-            entry.label.insert_str(0, &line);
+            entry.reply = Some((target.id, reply_line(target, bot_id, &speakers)));
         }
-        match entries.last_mut() {
-            Some(last) if last.role == Role::Assistant && entry.role == Role::Assistant => {
-                append_part(&mut last.content, &entry.content);
-                // Only the first part of an answer is posted as a reply.
-                if message.reference.is_some() {
-                    previous.clear();
-                }
-            }
-            _ => {
-                entries.push(entry);
-                previous.clear();
-            }
-        }
-        previous.push(message.id);
+        entry.surrounding = i < input.channel_newest_first.len()
+            && message.author.id != bot_id
+            && !addresses_bot(message, bot_id);
+        entries.push(entry);
     }
-
-    let newest_user = entries
-        .iter()
-        .rposition(|entry| entry.role == Role::User)
-        .ok_or(ContextError::NoUserMessage)?;
-    let reply_to = entries[newest_user].id;
-    // Preceding messages belong to the parent channel, where they were
-    // answered already; they are only background for the thread.
-    if input
-        .preceding_newest_first
-        .iter()
-        .any(|message| message.id == reply_to)
-    {
-        return Err(ContextError::NoUserMessage);
-    }
-    entries.truncate(newest_user + 1);
-
-    Ok(BuiltContext {
-        messages: trim_to_budget(entries, input.max_chars)
-            .into_iter()
-            .map(|entry| ChatMessage {
-                role: entry.role,
-                content: if entry.images.is_empty() {
-                    Content::Text(entry.text())
-                } else {
-                    Content::Parts(
-                        std::iter::once(Part::Text(entry.text()))
-                            .chain(entry.images)
-                            .collect(),
-                    )
-                },
-            })
-            .collect(),
-        reply_to,
-    })
+    entries
 }
 
 /// The line that tells the model which message a user replied to. It comes
@@ -374,12 +438,11 @@ fn without_reply_marker(text: &str) -> String {
     out
 }
 
-fn to_entry(
-    message: &Message,
+fn to_entry<'a>(
+    message: &'a Message,
     bot_id: Id<UserMarker>,
     speakers: &HashMap<Id<UserMarker>, &str>,
-    images: &HashMap<Id<AttachmentMarker>, ImageOutcome>,
-) -> Option<Entry> {
+) -> Option<Entry<'a>> {
     let author = &message.author;
     if author.system == Some(true)
         || (author.bot && author.id != bot_id)
@@ -388,107 +451,118 @@ fn to_entry(
         return None;
     }
 
+    let entry = |role, label, content| Entry {
+        role,
+        label,
+        content,
+        attachments: Vec::new(),
+        message,
+        posts: vec![message.id],
+        reply: None,
+        surrounding: false,
+    };
     if author.id == bot_id {
         if let Some((asker, prompt)) = asked_prompt(message) {
-            return Some(Entry {
-                role: Role::User,
-                label: format!("{}: ", without_reply_marker(asker)),
-                content: without_reply_marker(prompt),
-                attachments: Vec::new(),
-                images: Vec::new(),
-                id: message.id,
-            });
+            return Some(entry(
+                Role::User,
+                format!("{}: ", without_reply_marker(asker)),
+                without_reply_marker(prompt),
+            ));
         }
         let text = without_footer(without_cut_note(&message.content));
-        return (!text.is_empty()).then(|| Entry {
-            role: Role::Assistant,
-            label: String::new(),
-            content: text.to_string(),
-            attachments: Vec::new(),
-            images: Vec::new(),
-            id: message.id,
-        });
+        return (!text.is_empty()).then(|| entry(Role::Assistant, String::new(), text.to_string()));
     }
 
     let content = strip_mentions(&message.content, bot_id, &message.mentions, speakers);
     if content.is_empty() && message.attachments.is_empty() {
         return None;
     }
-    let mut parts = Vec::new();
-    let attachments = message
-        .attachments
-        .iter()
-        .map(|attachment| match images.get(&attachment.id) {
-            Some(ImageOutcome::Fetched { mime, base64 }) => {
-                parts.push(Part::ImageDataUrl {
-                    mime: (*mime).to_string(),
-                    base64: base64.clone(),
-                });
-                attachment_placeholder(attachment)
-            }
-            Some(ImageOutcome::TooLarge) => {
-                format!("[image: {} (omitted: too large)]", attachment.filename)
-            }
-            Some(ImageOutcome::Unreadable) => {
-                format!("[image: {} (omitted: unreadable)]", attachment.filename)
-            }
-            Some(ImageOutcome::DownloadFailed) => {
-                format!(
-                    "[image: {} (omitted: download failed)]",
-                    attachment.filename
-                )
-            }
-            None => attachment_placeholder(attachment),
-        })
-        .collect();
     Some(Entry {
-        role: Role::User,
-        label: format!("{}: ", without_reply_marker(display_name(message))),
-        content: without_reply_marker(&content),
-        attachments,
-        images: parts,
-        id: message.id,
+        attachments: message
+            .attachments
+            .iter()
+            .map(attachment_placeholder)
+            .collect(),
+        ..entry(
+            Role::User,
+            format!("{}: ", without_reply_marker(display_name(message))),
+            without_reply_marker(&content),
+        )
     })
 }
 
-/// Keeps the newest entries that fit in `max_chars`, oldest first and
-/// starting with a user message, since some providers reject a conversation
-/// that starts with the assistant. Only the content of the newest entry is
-/// cut; its label and attachment lines are always kept.
-fn trim_to_budget(mut entries: Vec<Entry>, max_chars: usize) -> Vec<Entry> {
-    let Some(mut newest) = entries.pop() else {
-        return entries;
+/// The text line for an attachment, with the reason when its image is not sent.
+fn attachment_line(attachment: &Attachment, outcome: Option<&ImageOutcome>) -> String {
+    let reason = match outcome {
+        Some(ImageOutcome::TooLarge) => "too large",
+        Some(ImageOutcome::Unreadable) => "unreadable",
+        Some(ImageOutcome::DownloadFailed) => "download failed",
+        Some(ImageOutcome::Fetched { .. }) | None => return attachment_placeholder(attachment),
     };
-    let newest_chars = newest.chars();
-    let content_chars = newest.content.chars().count();
+    format!("[image: {} (omitted: {reason})]", attachment.filename)
+}
+
+/// Drops entries until the rest fits in `max_chars`: the surrounding messages
+/// first, then the others, each from the oldest. The newest entry always
+/// stays, with its content cut if needed; its label and attachment lines are
+/// always kept. The result starts with a user message, since some providers
+/// reject a conversation that starts with the assistant.
+fn trim_to_budget(entries: Vec<Entry<'_>>, max_chars: usize) -> Vec<Entry<'_>> {
+    let mut sized: Vec<(usize, Entry<'_>)> = entries
+        .into_iter()
+        .map(|entry| (entry.chars(), entry))
+        .collect();
+    loop {
+        let first_user = sized
+            .iter()
+            .position(|(_, entry)| entry.role == Role::User)
+            .unwrap_or(0);
+        sized.drain(..first_user);
+
+        // Counted anew each time: dropping an entry can add a reply line to
+        // the one after it.
+        let mut previous = None;
+        let mut used = 0;
+        for (chars, entry) in &sized {
+            let line = entry.reply_line_after(previous).unwrap_or_default();
+            used += chars + line.chars().count();
+            previous = Some(entry);
+        }
+        if used <= max_chars || sized.len() <= 1 {
+            break;
+        }
+        let oldest = sized
+            .iter()
+            .position(|(_, entry)| entry.surrounding)
+            .unwrap_or(0);
+        sized.remove(oldest);
+    }
+
+    let mut kept: Vec<Entry<'_>> = Vec::with_capacity(sized.len());
+    for (_, mut entry) in sized {
+        if let Some(line) = entry.reply_line_after(kept.last()).map(str::to_string) {
+            entry.label.insert_str(0, &line);
+        }
+        kept.push(entry);
+    }
+    if let [newest] = kept.as_mut_slice() {
+        cut_content(newest, max_chars);
+    }
+    kept
+}
+
+fn cut_content(entry: &mut Entry<'_>, max_chars: usize) {
+    let content_chars = entry.content.chars().count();
     // The label and attachment lines are kept even when they alone go over
     // the budget: their length is bounded, and without them the model loses
     // who spoke, to what they replied, and which images are whose.
-    let room = max_chars.saturating_sub(newest_chars - content_chars);
+    let room = max_chars.saturating_sub(entry.chars() - content_chars);
     if content_chars > room {
-        let kept: String = newest.content.chars().take(room).collect();
-        newest.content = format!("{kept}{TRUNCATION_MARKER}")
+        let kept: String = entry.content.chars().take(room).collect();
+        entry.content = format!("{kept}{TRUNCATION_MARKER}")
             .trim_start()
             .to_string();
     }
-
-    let mut used = newest_chars.min(max_chars);
-    let mut kept = vec![newest];
-    while let Some(entry) = entries.pop() {
-        let chars = entry.chars();
-        if used + chars > max_chars {
-            break;
-        }
-        used += chars;
-        kept.push(entry);
-    }
-    kept.reverse();
-    let first_user = kept
-        .iter()
-        .position(|entry| entry.role == Role::User)
-        .unwrap_or(0);
-    kept.drain(..first_user);
-    kept
 }
 
 /// The name shown for the author: server nickname, then global name, then username.
@@ -613,7 +687,7 @@ mod tests {
         json!({"id": id.to_string(), "username": name, "discriminator": "0", "avatar": null})
     }
 
-    /// A regular message with the fields `build_context` reads; adjust the rest per test.
+    /// A regular message with the fields `Conversation` reads; adjust the rest per test.
     fn message(id: u64, author_id: u64, content: &str) -> Message {
         let name = match author_id {
             BOT => "pythia",
@@ -672,18 +746,33 @@ mod tests {
         build_with_budget(history_newest_first, starter, 32_000).unwrap()
     }
 
+    /// The input for a thread without channel messages; adjust the rest per test.
+    fn input<'a>(
+        history_newest_first: &'a [Message],
+        starter: Option<&'a Message>,
+    ) -> ContextInput<'a> {
+        ContextInput {
+            history_newest_first,
+            starter,
+            channel_newest_first: &[],
+            bot_id: Id::new(BOT),
+            max_surrounding_messages: 20,
+            max_chars: 32_000,
+        }
+    }
+
+    fn build_from(input: ContextInput<'_>) -> Result<BuiltContext, ContextError> {
+        Ok(Conversation::select(input)?.into_context(&HashMap::new()))
+    }
+
     fn build_with_budget(
         history_newest_first: &[Message],
         starter: Option<&Message>,
         max_chars: usize,
     ) -> Result<BuiltContext, ContextError> {
-        build_context(ContextInput {
-            history_newest_first,
-            starter,
-            preceding_newest_first: &[],
-            bot_id: Id::new(BOT),
+        build_from(ContextInput {
             max_chars,
-            images: &HashMap::new(),
+            ..input(history_newest_first, starter)
         })
     }
 
@@ -691,30 +780,50 @@ mod tests {
         history_newest_first: &[Message],
         images: &HashMap<Id<AttachmentMarker>, ImageOutcome>,
     ) -> BuiltContext {
-        build_context(ContextInput {
-            history_newest_first,
-            starter: None,
-            preceding_newest_first: &[],
-            bot_id: Id::new(BOT),
-            max_chars: 32_000,
-            images,
-        })
-        .unwrap()
+        Conversation::select(input(history_newest_first, None))
+            .unwrap()
+            .into_context(images)
     }
 
     fn build_after(
         history_newest_first: &[Message],
         starter: &Message,
-        preceding_newest_first: &[Message],
+        channel_newest_first: &[Message],
     ) -> Result<BuiltContext, ContextError> {
-        build_context(ContextInput {
-            history_newest_first,
-            starter: Some(starter),
-            preceding_newest_first,
-            bot_id: Id::new(BOT),
-            max_chars: 32_000,
-            images: &HashMap::new(),
+        build_from(ContextInput {
+            channel_newest_first,
+            ..input(history_newest_first, Some(starter))
         })
+    }
+
+    /// Selects from a channel's history the way a turn in a channel does.
+    fn select_in_channel(
+        history_newest_first: &[Message],
+        max_surrounding_messages: usize,
+        max_chars: usize,
+    ) -> Conversation<'_> {
+        let (question, before) =
+            addressed_history(history_newest_first, Id::new(BOT)).expect("a question");
+        Conversation::select(ContextInput {
+            channel_newest_first: before,
+            max_surrounding_messages,
+            max_chars,
+            ..input(std::slice::from_ref(question), None)
+        })
+        .unwrap()
+    }
+
+    fn build_in_channel(
+        history_newest_first: &[Message],
+        max_surrounding_messages: usize,
+        max_chars: usize,
+    ) -> BuiltContext {
+        select_in_channel(history_newest_first, max_surrounding_messages, max_chars)
+            .into_context(&HashMap::new())
+    }
+
+    fn ids(messages: &[&Message]) -> Vec<u64> {
+        messages.iter().map(|message| message.id.get()).collect()
     }
 
     fn mentioning_bot(id: u64, content: &str) -> Message {
@@ -816,8 +925,12 @@ mod tests {
     }
 
     fn addressed_ids(history_newest_first: &[Message]) -> Option<Vec<u64>> {
-        addressed_history(history_newest_first, Id::new(BOT))
-            .map(|messages| messages.iter().map(|m| m.id.get()).collect())
+        addressed_history(history_newest_first, Id::new(BOT)).map(|(question, before)| {
+            std::iter::once(question)
+                .chain(before)
+                .map(|m| m.id.get())
+                .collect()
+        })
     }
 
     #[test]
@@ -1218,13 +1331,13 @@ mod tests {
         let starter = message(2, BOT, "answer");
         let history = [message(3, ALICE, "next")];
 
-        let ids: Vec<_> =
-            user_messages_newest_first(&history, Some(&starter), &preceding, Id::new(BOT))
-                .iter()
-                .map(|m| m.id.get())
-                .collect();
+        let conversation = Conversation::select(ContextInput {
+            channel_newest_first: &preceding,
+            ..input(&history, Some(&starter))
+        })
+        .unwrap();
 
-        assert_eq!(ids, [3, 1]);
+        assert_eq!(ids(&conversation.user_messages_newest_first()), [3, 1]);
     }
 
     fn image_attachment(id: u64, filename: &str) -> Attachment {
@@ -1299,12 +1412,9 @@ mod tests {
         ];
         let starter = message(1, BOB, "first");
 
-        let ids: Vec<_> = user_messages_newest_first(&history, Some(&starter), &[], Id::new(BOT))
-            .iter()
-            .map(|m| m.id.get())
-            .collect();
+        let conversation = Conversation::select(input(&history, Some(&starter))).unwrap();
 
-        assert_eq!(ids, [2, 1]);
+        assert_eq!(ids(&conversation.user_messages_newest_first()), [2, 1]);
     }
 
     fn texts(context: &BuiltContext) -> Vec<(Role, &str)> {
@@ -1626,15 +1736,13 @@ mod tests {
             },
         )]);
 
-        let context = build_context(ContextInput {
-            history_newest_first: &[long],
-            starter: None,
-            preceding_newest_first: &[],
-            bot_id: Id::new(BOT),
+        let history = [long];
+        let context = Conversation::select(ContextInput {
             max_chars: 30,
-            images: &images,
+            ..input(&history, None)
         })
-        .unwrap();
+        .unwrap()
+        .into_context(&images);
 
         assert_eq!(
             context.messages,
@@ -1806,5 +1914,289 @@ mod tests {
             ),
             "ask about it"
         );
+    }
+
+    /// `count` messages by Bob that do not address the bot, newest first,
+    /// with ids from `first_id`.
+    fn chatter(first_id: u64, count: u64) -> Vec<Message> {
+        (first_id..first_id + count)
+            .rev()
+            .map(|id| message(id, BOB, &format!("chat {id}")))
+            .collect()
+    }
+
+    /// The total length of the given texts, as the budget counts it.
+    fn chars(texts: &[&str]) -> usize {
+        texts.iter().map(|text| text.chars().count()).sum()
+    }
+
+    #[test]
+    fn channel_keeps_the_newest_surrounding_messages_and_the_whole_conversation() {
+        let question = message(1, ALICE, "<@1000> q1");
+        let answer = replying_to(message(2, BOT, "a1"), &question);
+        let mut history = vec![
+            message(12, ALICE, "<@1000> q3"),
+            message(11, BOB, "I asked <@1000> too"),
+            message(10, BOB, "chat 10"),
+            replying_to(message(9, ALICE, "q2"), &answer),
+        ];
+        history.extend(chatter(3, 6));
+        history.extend([answer, question]);
+
+        assert_eq!(
+            texts(&build_in_channel(&history, 3, 32_000)),
+            [
+                (Role::User, "alice: q1"),
+                (Role::Assistant, "a1"),
+                (Role::User, "bob: chat 8"),
+                (Role::User, "[in reply to your message: \"a1\"]\nalice: q2"),
+                (Role::User, "bob: chat 10"),
+                (Role::User, "bob: I asked too"),
+                (Role::User, "alice: q3"),
+            ]
+        );
+    }
+
+    #[test]
+    fn messages_that_are_never_sent_do_not_count_as_surrounding() {
+        let mut other_bot = message(5, BOB, "beep");
+        other_bot.author.bot = true;
+        let mut joined = message(4, BOB, "");
+        joined.kind = MessageType::UserJoin;
+        let sticker = message(3, BOB, "");
+        let history = [
+            message(6, ALICE, "<@1000> q"),
+            other_bot,
+            joined,
+            sticker,
+            message(2, BOB, "kept"),
+            message(1, BOB, "dropped"),
+        ];
+
+        assert_eq!(
+            texts(&build_in_channel(&history, 1, 32_000)),
+            [(Role::User, "bob: kept"), (Role::User, "alice: q")]
+        );
+    }
+
+    #[test]
+    fn no_surrounding_messages_are_sent_when_the_limit_is_zero() {
+        let mut history = vec![message(10, ALICE, "<@1000> q2")];
+        history.extend(chatter(3, 3));
+        history.extend([message(2, BOT, "a1"), message(1, ALICE, "<@1000> q1")]);
+
+        assert_eq!(
+            texts(&build_in_channel(&history, 0, 32_000)),
+            [
+                (Role::User, "alice: q1"),
+                (Role::Assistant, "a1"),
+                (Role::User, "alice: q2"),
+            ]
+        );
+    }
+
+    #[test]
+    fn surrounding_messages_are_dropped_before_the_conversation_when_over_the_budget() {
+        let history = [
+            message(6, ALICE, "<@1000> q2"),
+            message(5, BOB, "chat 5"),
+            message(4, BOB, "chat 4"),
+            message(3, BOT, "a1"),
+            message(2, ALICE, "<@1000> q1"),
+            message(1, BOB, "chat 1"),
+        ];
+        let conversation = ["alice: q1", "a1", "alice: q2"];
+        let built = |max_chars| {
+            texts(&build_in_channel(&history, 20, max_chars))
+                .into_iter()
+                .map(|(_, text)| text.to_string())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            built(chars(&conversation) + chars(&["bob: chat 5"])),
+            ["alice: q1", "a1", "bob: chat 5", "alice: q2"]
+        );
+        assert_eq!(built(chars(&conversation)), conversation);
+        assert_eq!(built(chars(&conversation) - 1), ["alice: q2"]);
+        assert_eq!(built(1), ["alice: …(truncated)"]);
+    }
+
+    #[test]
+    fn answer_left_first_by_the_selection_is_not_sent() {
+        let history = [
+            message(4, ALICE, "<@1000> q2"),
+            message(3, BOB, "chat 3"),
+            message(2, BOT, "a1"),
+            message(1, BOB, "chat 1"),
+        ];
+
+        for (max_surrounding_messages, max_chars) in [
+            (1, 32_000),
+            (20, chars(&["a1", "bob: chat 3", "alice: q2"])),
+        ] {
+            assert_eq!(
+                texts(&build_in_channel(
+                    &history,
+                    max_surrounding_messages,
+                    max_chars
+                )),
+                [(Role::User, "bob: chat 3"), (Role::User, "alice: q2")]
+            );
+        }
+    }
+
+    #[test]
+    fn split_off_thread_limits_the_channel_messages_but_not_its_own() {
+        let mut channel = vec![message(7, ALICE, "<@1000> q1")];
+        channel.extend(chatter(1, 6));
+        let starter = message(8, BOT, "a1");
+        let mut thread = vec![message(40, ALICE, "q2")];
+        thread.extend(chatter(10, 25));
+
+        let context = build_from(ContextInput {
+            channel_newest_first: &channel,
+            max_surrounding_messages: 2,
+            ..input(&thread, Some(&starter))
+        })
+        .unwrap();
+
+        let texts = texts(&context);
+        assert_eq!(
+            texts[..5],
+            [
+                (Role::User, "bob: chat 5"),
+                (Role::User, "bob: chat 6"),
+                (Role::User, "alice: q1"),
+                (Role::Assistant, "a1"),
+                (Role::User, "bob: chat 10"),
+            ]
+        );
+        assert_eq!(texts.len(), 4 + 25 + 1);
+    }
+
+    #[test]
+    fn messages_left_out_are_not_image_candidates() {
+        let mut history = vec![message(10, ALICE, "<@1000> q2")];
+        history.extend(chatter(3, 3));
+        history.extend([message(2, BOT, "a1"), message(1, ALICE, "<@1000> q1")]);
+        for message in &mut history {
+            if !message.author.bot {
+                message.attachments = vec![image_attachment(message.id.get(), "x.png")];
+            }
+        }
+        let candidates = |max_surrounding_messages, max_chars| {
+            ids(
+                &select_in_channel(&history, max_surrounding_messages, max_chars)
+                    .user_messages_newest_first(),
+            )
+        };
+
+        assert_eq!(candidates(20, 32_000), [10, 5, 4, 3, 1]);
+        assert_eq!(candidates(1, 32_000), [10, 5, 1]);
+        assert_eq!(candidates(0, 32_000), [10, 1]);
+        assert_eq!(candidates(20, 1), [10]);
+    }
+
+    #[test]
+    fn notes_about_omitted_images_do_not_drop_selected_messages() {
+        let mut question = message(2, ALICE, "<@1000> q");
+        question.attachments = vec![image_attachment(7, "x.png")];
+        let history = [question, message(1, BOB, "chat")];
+        let budget = chars(&["bob: chat", "alice: q\n[image: x.png]"]);
+
+        let context = select_in_channel(&history, 20, budget)
+            .into_context(&HashMap::from([(Id::new(7), ImageOutcome::TooLarge)]));
+
+        assert_eq!(
+            texts(&context),
+            [
+                (Role::User, "bob: chat"),
+                (Role::User, "alice: q\n[image: x.png (omitted: too large)]"),
+            ]
+        );
+    }
+
+    #[test]
+    fn reply_to_a_message_left_out_is_quoted() {
+        let from_bob = message(1, BOB, "the build fails");
+        let history = [
+            replying_to(message(2, ALICE, "<@1000> why?"), &from_bob),
+            from_bob,
+        ];
+        let kept = ["bob: the build fails", "alice: why?"];
+        let quoted = "[in reply to \"bob\": \"the build fails\"]\nalice: why?";
+
+        assert_eq!(
+            texts(&build_in_channel(&history, 20, chars(&kept))),
+            kept.map(|text| (Role::User, text))
+        );
+        assert_eq!(
+            texts(&build_in_channel(&history, 0, 32_000)),
+            [(Role::User, quoted)]
+        );
+        // Over the budget by one character: the message is dropped, and what
+        // the quotation adds is counted as well.
+        assert_eq!(
+            texts(&build_in_channel(&history, 20, chars(&kept) - 1)),
+            [(
+                Role::User,
+                "[in reply to \"bob\": \"the build fails\"]\nalice: …(truncated)"
+            )]
+        );
+    }
+
+    #[test]
+    fn reply_is_not_quoted_when_only_messages_left_out_are_in_between() {
+        let question = message(1, ALICE, "<@1000> q1");
+        let answer = replying_to(message(2, BOT, "a1"), &question);
+        let mut history = vec![replying_to(message(10, ALICE, "q2"), &answer)];
+        history.extend(chatter(3, 2));
+        history.extend([answer, question]);
+
+        assert_eq!(
+            texts(&build_in_channel(&history, 0, 32_000))[2],
+            (Role::User, "alice: q2")
+        );
+        assert_eq!(
+            texts(&build_in_channel(&history, 1, 32_000))[3],
+            (Role::User, "[in reply to your message: \"a1\"]\nalice: q2")
+        );
+    }
+
+    #[test]
+    fn answers_with_a_message_left_out_in_between_stay_separate() {
+        let first = message(1, ALICE, "<@1000> q1");
+        let second = message(2, ALICE, "<@1000> q2");
+        let first_answer = replying_to(message(3, BOT, "```rust\na\n```"), &first);
+        let second_answer = replying_to(message(6, BOT, "```rust\nb\n```"), &second);
+        let history = [
+            replying_to(message(8, ALICE, "q3"), &first_answer),
+            message(7, BOT, "more on q2"),
+            second_answer,
+            message(5, BOB, "chat"),
+            message(4, BOT, "more on q1"),
+            first_answer,
+            second,
+            first,
+        ];
+
+        let everything = build_in_channel(&history, 20, 32_000);
+        let sent: Vec<_> = texts(&everything).iter().map(|(_, text)| *text).collect();
+        assert!(sent.contains(&"bob: chat"));
+        for (max_surrounding_messages, max_chars) in [(0, 32_000), (20, chars(&sent) - 1)] {
+            let context = build_in_channel(&history, max_surrounding_messages, max_chars);
+            assert_eq!(
+                texts(&context)[2..],
+                [
+                    (Role::Assistant, "```rust\na\n```\nmore on q1"),
+                    (Role::Assistant, "```rust\nb\n```\nmore on q2"),
+                    (
+                        Role::User,
+                        "[in reply to your message: \"```rust a ```\"]\nalice: q3"
+                    ),
+                ]
+            );
+        }
     }
 }
