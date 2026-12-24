@@ -41,7 +41,8 @@ pub struct ContextInput<'a> {
     pub channel_newest_first: &'a [Message],
     pub bot_id: Id<UserMarker>,
     /// How many of the newest surrounding messages are kept: user messages
-    /// in the channel that do not address the bot.
+    /// in the channel that do not address the bot, are not replied to by one
+    /// that does, and were not answered by the bot.
     pub max_surrounding_messages: usize,
     /// Character budget for all messages; the system prompt, images, and
     /// notes about images that could not be sent do not count.
@@ -314,8 +315,13 @@ impl<'a> Conversation<'a> {
             !dropped
         });
 
+        // Only in a channel: a thread keeps its newest messages without gaps.
+        let subject = entries
+            .last()
+            .and_then(|entry| entry.message.reference.as_ref()?.message_id)
+            .filter(|&id| input.channel_newest_first.iter().any(|m| m.id == id));
         Ok(Self {
-            entries: trim_to_budget(entries, input.max_chars),
+            entries: trim_to_budget(entries, subject, input.max_chars),
             reply_to,
         })
     }
@@ -385,11 +391,12 @@ fn to_entries<'a>(input: &ContextInput<'a>) -> Vec<Entry<'a>> {
         .map(|message| (message.author.id, display_name(message)))
         .collect();
 
-    // An answer needs its question next to it even when that no longer
-    // addresses the bot, e.g. because the message it replied to was deleted.
+    // What users ask the bot about is part of the conversation. So is every
+    // question it answered, even when that no longer addresses the bot, e.g.
+    // because the message it replied to was deleted.
     let related: HashSet<Id<MessageMarker>> = chronological
         .clone()
-        .filter(|message| message.author.id == bot_id)
+        .filter(|message| message.author.id == bot_id || addresses_bot(message, bot_id))
         .filter_map(|message| message.reference.as_ref()?.message_id)
         .collect();
 
@@ -576,33 +583,61 @@ fn attachment_line(attachment: &Attachment, outcome: Option<&ImageOutcome>) -> S
 }
 
 /// Drops entries until the rest fits in `max_chars`: the surrounding messages
-/// first, then the others, each from the oldest. The newest entry always
-/// stays, with its content cut if needed; its label and attachment lines are
+/// first, then the others, each from the oldest. `subject`, the message or
+/// answer that the newest entry replies to, stays if both fit. The newest entry
+/// always stays, with its content cut if needed; its label and attachment lines are
 /// always kept. Answers left first are dropped with their question, since some
 /// providers reject a conversation that starts with the assistant, unless the
 /// question is unknown.
-fn trim_to_budget(mut entries: Vec<Entry<'_>>, max_chars: usize) -> Vec<Entry<'_>> {
+fn trim_to_budget(
+    mut entries: Vec<Entry<'_>>,
+    subject: Option<Id<MessageMarker>>,
+    max_chars: usize,
+) -> Vec<Entry<'_>> {
+    let mut subject = subject.map_or_else(Vec::new, |post| answer_posts(&entries, post));
+    let newest = entries.len().saturating_sub(1);
+    let essential = entries
+        .iter()
+        .enumerate()
+        .filter(|(i, entry)| *i == newest || subject.contains(&entry.message.id))
+        .map(|(_, entry)| entry);
+    if used_chars(essential) > max_chars {
+        subject.clear();
+    }
+    let needs_question = |entry: &Entry<'_>| {
+        entry.role == Role::Assistant
+            && !entry.without_question
+            && !subject.contains(&entry.message.id)
+    };
+
     loop {
-        let first = entries
-            .iter()
-            .position(|entry| entry.role == Role::User || entry.without_question)
-            .unwrap_or(0);
-        entries.drain(..first);
+        while entries.len() > 1 && needs_question(&entries[0]) {
+            entries.remove(0);
+        }
         // Counted anew each time: dropping an entry can add a reply line to
         // the one after it.
         if used_chars(&entries) <= max_chars || entries.len() <= 1 {
             break;
         }
-        let oldest = entries
+        let older = &entries[..entries.len() - 1];
+        let oldest = older
             .iter()
             .position(|entry| entry.surrounding)
+            .or_else(|| {
+                older
+                    .iter()
+                    .position(|entry| !subject.contains(&entry.message.id))
+            })
             .unwrap_or(0);
-        let mut dropped = entries.remove(oldest).message.id;
-        while entries
-            .get(oldest)
-            .is_some_and(|entry| entry.continues == Some(dropped))
-        {
-            dropped = entries.remove(oldest).message.id;
+        let dropped = entries.remove(oldest);
+        // Behind a kept subject, answers would seem to answer that instead
+        // of the dropped question.
+        let was_question = dropped.role == Role::User && !dropped.surrounding;
+        let mut last = dropped.message.id;
+        while entries.get(oldest).is_some_and(|entry| {
+            entry.continues == Some(last) || (was_question && needs_question(entry))
+        }) {
+            last = entries.remove(oldest).message.id;
         }
     }
     let mut kept = join(entries);
@@ -610,6 +645,23 @@ fn trim_to_budget(mut entries: Vec<Entry<'_>>, max_chars: usize) -> Vec<Entry<'_
         cut_content(newest, max_chars);
     }
     kept
+}
+
+/// The posts of the answer that `post` is part of, or only `post` when it is
+/// not an answer.
+fn answer_posts(entries: &[Entry<'_>], post: Id<MessageMarker>) -> Vec<Id<MessageMarker>> {
+    let mut posts = vec![post];
+    for entry in entries.iter().rev() {
+        if posts.contains(&entry.message.id) {
+            posts.extend(entry.continues);
+        }
+    }
+    for entry in entries {
+        if entry.continues.is_some_and(|id| posts.contains(&id)) {
+            posts.push(entry.message.id);
+        }
+    }
+    posts
 }
 
 /// Whether an [`OMITTED_NOTE`] is needed for the context to start with a user message.
@@ -621,14 +673,13 @@ fn starts_with_answer(entries: &[Entry<'_>]) -> bool {
 
 /// The length of all entries once [`join`]ed, with the [`OMITTED_NOTE`] if any;
 /// a little more when a code block that was split is put back together.
-fn used_chars(entries: &[Entry<'_>]) -> usize {
+fn used_chars<'e, 'm: 'e>(entries: impl IntoIterator<Item = &'e Entry<'m>>) -> usize {
     let mut before = RightBefore::default();
-    let mut used = if starts_with_answer(entries) {
-        OMITTED_NOTE.chars().count()
-    } else {
-        0
-    };
+    let mut used = 0;
     for entry in entries {
+        if before.role.is_none() && entry.role == Role::Assistant {
+            used += OMITTED_NOTE.chars().count();
+        }
         used += entry.size
             + entry
                 .reply_line_after(&before)
@@ -2325,32 +2376,221 @@ mod tests {
     }
 
     #[test]
-    fn reply_to_a_message_left_out_is_quoted() {
+    fn message_asked_about_is_sent_in_full_behind_newer_surrounding_messages() {
+        let long = "x".repeat(800);
+        let about = message(1, BOB, &long);
+        let question = replying_to(message(50, ALICE, "<@1000> what is this?"), &about);
+        let mut history = vec![question.clone()];
+        history.extend(chatter(10, 25));
+        history.push(about);
+
+        let context = build_in_channel(&history, 20, 32_000);
+        assert_eq!(
+            texts(&context)[..2],
+            [
+                (Role::User, format!("bob: {long}").as_str()),
+                (Role::User, "bob: chat 15"),
+            ]
+        );
+        assert_eq!(texts(&context).len(), 22);
+
+        // It stays for the questions after that.
+        history.insert(0, replying_to(message(51, BOT, "a1"), &question));
+        history.insert(0, message(52, ALICE, "<@1000> and why?"));
+        assert_eq!(
+            texts(&build_in_channel(&history, 0, 32_000))[0],
+            (Role::User, format!("bob: {long}").as_str())
+        );
+    }
+
+    #[test]
+    fn message_asked_about_is_kept_before_the_older_conversation() {
+        let mut about = message(20, BOB, "");
+        about.attachments = vec![image_attachment(7, "x.png")];
+        let mut history = vec![
+            replying_to(message(21, ALICE, "<@1000> what is this?"), &about),
+            about,
+        ];
+        for id in (1..=4).rev() {
+            let question = message(id * 2, ALICE, "<@1000> q");
+            history.push(replying_to(
+                message(id * 2 + 1, BOT, &"a".repeat(8000)),
+                &question,
+            ));
+            history.push(question);
+        }
+
+        let conversation = select_in_channel(&history, 20, 32_000);
+
+        assert_eq!(
+            ids(&conversation.user_messages_newest_first()),
+            [21, 20, 8, 6, 4]
+        );
+        assert_eq!(
+            texts(&conversation.into_context(&HashMap::new()))[6..],
+            [
+                (Role::User, "bob: [image: x.png]"),
+                (Role::User, "alice: what is this?"),
+            ]
+        );
+    }
+
+    #[test]
+    fn answer_asked_about_is_kept_without_its_question_when_over_the_budget() {
+        let q1 = message(1, ALICE, "<@1000> q1");
+        let a1 = replying_to(message(2, BOT, "part 1"), &q1);
+        let a1_end = message(3, BOT, "part 2");
+        let q2 = message(4, ALICE, "<@1000> q2");
+        let a2 = replying_to(message(5, BOT, "a2"), &q2);
+        let history = [
+            replying_to(message(6, ALICE, "more"), &a1_end),
+            a2,
+            q2,
+            a1_end,
+            a1,
+            q1,
+        ];
+        let kept = [OMITTED.1, "part 1\npart 2", "alice: more"];
+
+        assert_eq!(
+            texts(&build_in_channel(&history, 20, chars(&kept))),
+            [
+                OMITTED,
+                (Role::Assistant, "part 1\npart 2"),
+                (Role::User, "alice: more"),
+            ]
+        );
+    }
+
+    #[test]
+    fn message_asked_about_is_quoted_when_it_does_not_fit() {
         let from_bob = message(1, BOB, "the build fails");
         let history = [
             replying_to(message(2, ALICE, "<@1000> why?"), &from_bob),
             from_bob,
         ];
         let kept = ["bob: the build fails", "alice: why?"];
-        let quoted = "[in reply to \"bob\": \"the build fails\"]\nalice: why?";
 
         assert_eq!(
-            texts(&build_in_channel(&history, 20, chars(&kept))),
+            texts(&build_in_channel(&history, 0, chars(&kept))),
             kept.map(|text| (Role::User, text))
-        );
-        assert_eq!(
-            texts(&build_in_channel(&history, 0, 32_000)),
-            [(Role::User, quoted)]
         );
         // Over the budget by one character: the message is dropped, and what
         // the quotation adds is counted as well.
         assert_eq!(
-            texts(&build_in_channel(&history, 20, chars(&kept) - 1)),
+            texts(&build_in_channel(&history, 0, chars(&kept) - 1)),
             [(
                 Role::User,
                 "[in reply to \"bob\": \"the build fails\"]\nalice: …(truncated)"
             )]
         );
+    }
+
+    /// The history of a channel, newest first, made up from `seed`; it ends
+    /// with a question.
+    fn made_up_history(seed: u64) -> Vec<Message> {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut random = move |below: usize| {
+            // xorshift64
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state >> 33).unwrap() % below
+        };
+        let mut history: Vec<Message> = Vec::new();
+        let count = random(25) as u64;
+        for id in 1..=count {
+            let text = format!("{id} {}", "x".repeat(random(60)));
+            let target = match random(4) {
+                0 => Some(message(900, ALICE, "gone")),
+                _ if history.is_empty() => None,
+                _ => Some(history[random(history.len())].clone()),
+            };
+            let message = match (random(8), target) {
+                (0, _) => message(id, ALICE, &format!("<@1000> {text}")),
+                (1, Some(target)) => {
+                    replying_to(message(id, ALICE, &format!("<@1000> {text}")), &target)
+                }
+                (2, Some(target)) => replying_to(message(id, BOB, &text), &target),
+                (3 | 4, Some(target)) => {
+                    replying_to(message(id, BOT, &format!("```\n{text}\n```")), &target)
+                }
+                (5, _) => message(id, BOT, &format!("```\n{text}\n```")),
+                (6, _) => message(id, BOT, ""),
+                _ => message(id, BOB, &text),
+            };
+            history.push(message);
+        }
+        history.retain(|_| random(6) > 0);
+        let question = message(100, ALICE, "<@1000> the question");
+        history.push(match history.len() {
+            0 => question,
+            len if random(2) == 0 => {
+                let target = history[random(len)].clone();
+                replying_to(question, &target)
+            }
+            _ => question,
+        });
+        history.reverse();
+        history
+    }
+
+    #[test]
+    fn any_channel_history_yields_a_valid_context_within_the_budget() {
+        for seed in 0..1000 {
+            let history = made_up_history(seed);
+            // Read by a thread, the question comes after the newest answer.
+            let split_off = history[1..]
+                .iter()
+                .position(|message| is_split_off(message, Id::new(BOT)));
+            for max_surrounding_messages in [0, 3, 100] {
+                for max_chars in [1, 60, 150, 400, 32_000] {
+                    let limits = ContextInput {
+                        channel_newest_first: &history[1..],
+                        max_surrounding_messages,
+                        max_chars,
+                        ..input(&history[..1], None)
+                    };
+                    let mut contexts = vec![build_from(limits).unwrap()];
+                    if let Some(starter) = split_off {
+                        contexts.push(
+                            build_from(ContextInput {
+                                channel_newest_first: &history[starter + 2..],
+                                max_surrounding_messages,
+                                max_chars,
+                                ..input(&history[..1], Some(&history[starter + 1]))
+                            })
+                            .unwrap(),
+                        );
+                    }
+                    for context in contexts {
+                        let case = format!(
+                            "seed {seed}, {max_surrounding_messages} messages, {max_chars} chars: {context:?}"
+                        );
+                        let sent = texts(&context);
+                        let (last, older) = sent.split_last().unwrap();
+                        assert_eq!(context.reply_to, Id::new(100), "{case}");
+                        assert_eq!(last.0, Role::User, "{case}");
+                        assert!(last.1.contains("alice: "), "{case}");
+                        assert_eq!(sent[0].0, Role::User, "{case}");
+                        assert!(
+                            !sent
+                                .windows(2)
+                                .any(|pair| pair.iter().all(|(role, _)| *role == Role::Assistant)),
+                            "{case}"
+                        );
+                        // Alone, the question may exceed the budget by its
+                        // label and the mark of the cut.
+                        if !older.is_empty() {
+                            let used: usize =
+                                sent.iter().map(|(_, text)| text.chars().count()).sum();
+                            assert!(used <= max_chars, "{case}");
+                            assert!(last.1.ends_with("alice: the question"), "{case}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
