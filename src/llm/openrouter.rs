@@ -43,6 +43,7 @@ const LOOKUP_RETRY_POLICY: RetryPolicy = RetryPolicy {
 // Not `Debug`: it holds the API key.
 pub struct OpenRouterClient {
     http: reqwest::Client,
+    url: String,
     api_key: String,
     model: String,
     system_prompt: String,
@@ -61,6 +62,7 @@ impl OpenRouterClient {
     ) -> Self {
         Self {
             http,
+            url: CHAT_COMPLETIONS_URL.to_string(),
             api_key,
             model,
             system_prompt,
@@ -110,7 +112,7 @@ impl OpenRouterClient {
 
         let response = self
             .http
-            .post(CHAT_COMPLETIONS_URL)
+            .post(&self.url)
             .header(AUTHORIZATION, format!("Bearer {}", self.api_key))
             .header("HTTP-Referer", REFERER)
             .header("X-Title", TITLE)
@@ -790,7 +792,7 @@ mod tests {
     use serde_json::{Value, json};
     use std::{
         io::{BufRead as _, BufReader, Read as _, Write as _},
-        net::TcpListener,
+        net::{TcpListener, TcpStream},
         sync::Mutex,
     };
     use tracing::{Dispatch, subscriber::NoSubscriber};
@@ -1372,12 +1374,30 @@ mod tests {
         std::thread::spawn(move || {
             for response in responses {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut request = BufReader::new(stream.try_clone().unwrap()).lines();
-                while request.next().is_some_and(|line| !line.unwrap().is_empty()) {}
+                read_request(&stream);
                 stream.write_all(response.as_bytes()).unwrap();
             }
         });
         url
+    }
+
+    // Closing a connection with unread data resets it, which can discard the
+    // response, so the body has to be read too.
+    fn read_request(stream: &TcpStream) {
+        let mut reader = BufReader::new(stream);
+        let mut body_len = 0;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let line = line.trim_end().to_ascii_lowercase();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(len) = line.strip_prefix("content-length:") {
+                body_len = len.trim().parse().unwrap();
+            }
+        }
+        reader.read_exact(&mut vec![0; body_len]).unwrap();
     }
 
     /// `Retry-After: 0` keeps the tests from waiting out the real delays.
@@ -1449,6 +1469,89 @@ mod tests {
 
             assert!(format!("{error:#}").contains(expected), "{error:#}");
         }
+    }
+
+    fn chat_client(url: String, timeout: Duration) -> OpenRouterClient {
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(timeout)
+            .build()
+            .unwrap();
+        let mut client = OpenRouterClient::new(http, String::new(), MODEL.into(), String::new(), 2);
+        client.url = url;
+        client
+    }
+
+    fn ping() -> ChatRequest {
+        ChatRequest {
+            messages: vec![user(Content::Text("ping".to_string()))],
+            max_output_tokens: 32,
+            tools: Vec::new(),
+            reasoning_effort: None,
+        }
+    }
+
+    fn answer() -> String {
+        let body = completion(json!({"message": {"content": "pong"}, "finish_reason": "stop"}));
+        http_response("200 OK", &String::from_utf8(body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn chat_answers_after_retrying_a_server_error() {
+        let url = serve(vec![http_response("503 Service Unavailable", ""), answer()]);
+
+        let response = chat_client(url, LOOKUP_TIMEOUT)
+            .chat(&ping())
+            .await
+            .unwrap();
+
+        assert_eq!(response.text, "pong");
+    }
+
+    #[tokio::test]
+    async fn chat_sends_a_request_that_may_have_been_billed_only_once() {
+        let request_timeout = serve(vec![http_response("408 Request Timeout", ""), answer()]);
+        let cut_body = serve(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{".to_string(),
+            answer(),
+        ]);
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent_url = format!("http://{}", silent.local_addr().unwrap());
+
+        let status_error = chat_client(request_timeout, LOOKUP_TIMEOUT)
+            .chat(&ping())
+            .await;
+        let cut_error = chat_client(cut_body, LOOKUP_TIMEOUT).chat(&ping()).await;
+        let timeout_error = chat_client(silent_url, Duration::from_millis(50))
+            .chat(&ping())
+            .await;
+
+        assert!(
+            matches!(
+                status_error,
+                Err(LlmError::Timeout {
+                    retries: 0,
+                    status: Some(408),
+                    ..
+                })
+            ),
+            "{status_error:?}"
+        );
+        assert!(
+            matches!(cut_error, Err(LlmError::Transport { retries: 0, .. })),
+            "{cut_error:?}"
+        );
+        assert!(
+            matches!(
+                timeout_error,
+                Err(LlmError::Timeout {
+                    retries: 0,
+                    status: None,
+                    ..
+                })
+            ),
+            "{timeout_error:?}"
+        );
     }
 
     #[tokio::test]
