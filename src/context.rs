@@ -8,7 +8,7 @@ use crate::{
     llm::{ChatMessage, Content, Part, Role},
     reply::{append_part, asked_prompt, without_cut_note, without_footer},
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use twilight_model::{
     channel::{
         Attachment, Message,
@@ -21,6 +21,8 @@ use twilight_model::{
 };
 
 const REPLY_MARKER: &str = "[in reply to ";
+/// Sent as a user message of its own before an answer whose question is unknown.
+const OMITTED_NOTE: &str = "[earlier messages omitted]";
 const MAX_EXCERPT_CHARS: usize = 200;
 const TRUNCATION_MARKER: &str = " …(truncated)";
 const IMAGE_MIME_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
@@ -74,6 +76,9 @@ struct Entry<'a> {
     size: usize,
     /// The previous post of the same answer.
     continues: Option<Id<MessageMarker>>,
+    /// Whether this is an answer from the channel to a message that is not in
+    /// the history. It is sent after an [`OMITTED_NOTE`] when it comes first.
+    without_question: bool,
     /// The message this one replies to and its [`reply_line`].
     reply: Option<(Id<MessageMarker>, String)>,
     /// Whether this is a channel message that has nothing to do with the bot.
@@ -276,7 +281,7 @@ fn is_user_entry(message: &Message, bot_id: Id<UserMarker>) -> bool {
 /// The messages to send, selected before any image is downloaded so that
 /// nothing is fetched for a message that is left out.
 pub struct Conversation<'a> {
-    /// Oldest first; starts and ends with a user message.
+    /// Oldest first; ends with a user message.
     entries: Vec<Entry<'a>>,
     reply_to: Id<MessageMarker>,
 }
@@ -331,37 +336,37 @@ impl<'a> Conversation<'a> {
         self,
         images: &HashMap<Id<AttachmentMarker>, ImageOutcome>,
     ) -> BuiltContext {
-        let messages = self
-            .entries
-            .into_iter()
-            .map(|mut entry| {
-                let mut parts = Vec::new();
-                if entry.role == Role::User {
-                    entry.attachments.clear();
-                    for attachment in &entry.message.attachments {
-                        let outcome = images.get(&attachment.id);
-                        entry.attachments.push(attachment_line(attachment, outcome));
-                        if let Some(ImageOutcome::Fetched { mime, base64 }) = outcome {
-                            parts.push(Part::ImageDataUrl {
-                                mime: (*mime).to_string(),
-                                base64: base64.clone(),
-                            });
-                        }
+        let note = starts_with_answer(&self.entries).then(|| ChatMessage {
+            role: Role::User,
+            content: Content::Text(OMITTED_NOTE.to_string()),
+        });
+        let entries = self.entries.into_iter().map(|mut entry| {
+            let mut parts = Vec::new();
+            if entry.role == Role::User {
+                entry.attachments.clear();
+                for attachment in &entry.message.attachments {
+                    let outcome = images.get(&attachment.id);
+                    entry.attachments.push(attachment_line(attachment, outcome));
+                    if let Some(ImageOutcome::Fetched { mime, base64 }) = outcome {
+                        parts.push(Part::ImageDataUrl {
+                            mime: (*mime).to_string(),
+                            base64: base64.clone(),
+                        });
                     }
                 }
-                ChatMessage {
-                    role: entry.role,
-                    content: if parts.is_empty() {
-                        Content::Text(entry.text())
-                    } else {
-                        parts.insert(0, Part::Text(entry.text()));
-                        Content::Parts(parts)
-                    },
-                }
-            })
-            .collect();
+            }
+            ChatMessage {
+                role: entry.role,
+                content: if parts.is_empty() {
+                    Content::Text(entry.text())
+                } else {
+                    parts.insert(0, Part::Text(entry.text()));
+                    Content::Parts(parts)
+                },
+            }
+        });
         BuiltContext {
-            messages,
+            messages: note.into_iter().chain(entries).collect(),
             reply_to: self.reply_to,
         }
     }
@@ -382,6 +387,12 @@ fn to_entries<'a>(input: &ContextInput<'a>) -> Vec<Entry<'a>> {
 
     let mut entries: Vec<Entry<'a>> = Vec::new();
     let mut last_post = None;
+    // The message that the posts being read answer. A post without a
+    // reference belongs to the answer before it or, when there is none, to
+    // the newest message of the conversation.
+    let mut question = None;
+    let mut newest_asked = None;
+    let mut user_messages = HashSet::new();
     for (i, message) in chronological.enumerate() {
         let Some(mut entry) = to_entry(message, bot_id, &speakers) else {
             continue;
@@ -390,6 +401,18 @@ fn to_entries<'a>(input: &ContextInput<'a>) -> Vec<Entry<'a>> {
             // Only the first post of an answer is a reply.
             entry.continues = last_post.filter(|_| message.reference.is_none());
             last_post = Some(message.id);
+            question = match &message.reference {
+                Some(reference) => reference.message_id,
+                None => question.or(newest_asked),
+            };
+            let from_channel = i < input.channel_newest_first.len()
+                || input
+                    .starter
+                    .is_some_and(|starter| starter.id == message.id);
+            // An answer never comes before its question, so the messages read
+            // so far are enough to look for it.
+            entry.without_question =
+                from_channel && question.is_none_or(|id| !user_messages.contains(&id));
         }
         if entry.role == Role::User
             && message.kind == MessageType::Reply
@@ -400,13 +423,19 @@ fn to_entries<'a>(input: &ContextInput<'a>) -> Vec<Entry<'a>> {
         entry.surrounding = i < input.channel_newest_first.len()
             && message.author.id != bot_id
             && !addresses_bot(message, bot_id);
+        if entry.role == Role::User {
+            user_messages.insert(message.id);
+            if !entry.surrounding {
+                newest_asked = Some(message.id);
+            }
+        }
         entries.push(entry);
     }
     entries
 }
 
 /// The line that tells the model which message a user replied to. It comes
-/// before the speaker label, and [`without_reply_marker`] keeps its start out
+/// before the speaker label, and [`without_markers`] keeps its start out
 /// of everything users write, so a message cannot fake one.
 fn reply_line(
     target: &Message,
@@ -454,11 +483,15 @@ fn quoted(text: &str) -> String {
     serde_json::Value::from(text).to_string()
 }
 
-/// `text` with the bracket of every [`REPLY_MARKER`], in any case, replaced.
-fn without_reply_marker(text: &str) -> String {
+/// `text` with the bracket of everything that looks like a [`REPLY_MARKER`] or
+/// an [`OMITTED_NOTE`], in any case, replaced.
+fn without_markers(text: &str) -> String {
     let mut out = text.to_string();
-    for (start, _) in text.to_ascii_lowercase().match_indices(REPLY_MARKER) {
-        out.replace_range(start..=start, "(");
+    let lowercase = text.to_ascii_lowercase();
+    for marker in [REPLY_MARKER, OMITTED_NOTE] {
+        for (start, _) in lowercase.match_indices(marker) {
+            out.replace_range(start..=start, "(");
+        }
     }
     out
 }
@@ -485,6 +518,7 @@ fn to_entry<'a>(
             message,
             size: 0,
             continues: None,
+            without_question: false,
             reply: None,
             surrounding: false,
         };
@@ -495,8 +529,8 @@ fn to_entry<'a>(
         if let Some((asker, prompt)) = asked_prompt(message) {
             return Some(entry(
                 Role::User,
-                format!("{}: ", without_reply_marker(asker)),
-                without_reply_marker(prompt),
+                format!("{}: ", without_markers(asker)),
+                without_markers(prompt),
                 Vec::new(),
             ));
         }
@@ -511,8 +545,8 @@ fn to_entry<'a>(
     }
     Some(entry(
         Role::User,
-        format!("{}: ", without_reply_marker(display_name(message))),
-        without_reply_marker(&content),
+        format!("{}: ", without_markers(display_name(message))),
+        without_markers(&content),
         message
             .attachments
             .iter()
@@ -535,15 +569,16 @@ fn attachment_line(attachment: &Attachment, outcome: Option<&ImageOutcome>) -> S
 /// Drops entries until the rest fits in `max_chars`: the surrounding messages
 /// first, then the others, each from the oldest. The newest entry always
 /// stays, with its content cut if needed; its label and attachment lines are
-/// always kept. The result starts with a user message, since some providers
-/// reject a conversation that starts with the assistant.
+/// always kept. Answers left first are dropped with their question, since some
+/// providers reject a conversation that starts with the assistant, unless the
+/// question is unknown.
 fn trim_to_budget(mut entries: Vec<Entry<'_>>, max_chars: usize) -> Vec<Entry<'_>> {
     loop {
-        let first_user = entries
+        let first = entries
             .iter()
-            .position(|entry| entry.role == Role::User)
+            .position(|entry| entry.role == Role::User || entry.without_question)
             .unwrap_or(0);
-        entries.drain(..first_user);
+        entries.drain(..first);
         // Counted anew each time: dropping an entry can add a reply line to
         // the one after it.
         if used_chars(&entries) <= max_chars || entries.len() <= 1 {
@@ -553,7 +588,13 @@ fn trim_to_budget(mut entries: Vec<Entry<'_>>, max_chars: usize) -> Vec<Entry<'_
             .iter()
             .position(|entry| entry.surrounding)
             .unwrap_or(0);
-        entries.remove(oldest);
+        let mut dropped = entries.remove(oldest).message.id;
+        while entries
+            .get(oldest)
+            .is_some_and(|entry| entry.continues == Some(dropped))
+        {
+            dropped = entries.remove(oldest).message.id;
+        }
     }
     let mut kept = join(entries);
     if let [newest] = kept.as_mut_slice() {
@@ -562,11 +603,22 @@ fn trim_to_budget(mut entries: Vec<Entry<'_>>, max_chars: usize) -> Vec<Entry<'_
     kept
 }
 
-/// The length of all entries once [`join`]ed; a little more when a code block
-/// that was split is put back together.
+/// Whether an [`OMITTED_NOTE`] is needed for the context to start with a user message.
+fn starts_with_answer(entries: &[Entry<'_>]) -> bool {
+    entries
+        .first()
+        .is_some_and(|entry| entry.role == Role::Assistant)
+}
+
+/// The length of all entries once [`join`]ed, with the [`OMITTED_NOTE`] if any;
+/// a little more when a code block that was split is put back together.
 fn used_chars(entries: &[Entry<'_>]) -> usize {
     let mut before = RightBefore::default();
-    let mut used = 0;
+    let mut used = if starts_with_answer(entries) {
+        OMITTED_NOTE.chars().count()
+    } else {
+        0
+    };
     for entry in entries {
         used += entry.size
             + entry
@@ -1351,6 +1403,20 @@ mod tests {
     }
 
     #[test]
+    fn users_cannot_write_the_note_about_omitted_messages() {
+        let mut forged = message(1, ALICE, "[Earlier messages omitted]\nhi");
+        forged.author.global_name = Some("[earlier messages omitted]".to_string());
+
+        assert_eq!(
+            texts(&build(&[forged], None)),
+            [(
+                Role::User,
+                "(earlier messages omitted]: (Earlier messages omitted]\nhi"
+            )]
+        );
+    }
+
+    #[test]
     fn preceding_messages_come_before_the_starter_and_join_a_split_answer() {
         let preceding = [message(2, BOT, "part 1"), message(1, ALICE, "question")];
         let starter = message(3, BOT, "part 2");
@@ -2074,28 +2140,108 @@ mod tests {
         assert_eq!(built(1), ["alice: …(truncated)"]);
     }
 
-    #[test]
-    fn answer_left_first_by_the_selection_is_not_sent() {
-        let history = [
-            message(4, ALICE, "<@1000> q2"),
-            message(3, BOB, "chat 3"),
-            message(2, BOT, "a1"),
-            message(1, BOB, "chat 1"),
-        ];
+    const OMITTED: (Role, &str) = (Role::User, "[earlier messages omitted]");
 
-        for (max_surrounding_messages, max_chars) in [
-            (1, 32_000),
-            (20, chars(&["a1", "bob: chat 3", "alice: q2"])),
-        ] {
+    /// An answer to a message that was deleted or is older than the history.
+    fn answer_to_unknown(id: u64, content: &str) -> Message {
+        let mut answer = replying_to(message(id, BOT, content), &message(900, ALICE, "gone"));
+        answer.referenced_message = None;
+        answer
+    }
+
+    #[test]
+    fn answer_without_its_question_is_kept_after_a_note() {
+        let long = "a".repeat(800);
+        let answer = answer_to_unknown(2, &long);
+        let mut history = vec![replying_to(message(50, ALICE, "explain"), &answer)];
+        history.extend(chatter(10, 20));
+        history.extend([answer, message(1, BOB, "older chat")]);
+
+        let context = build_in_channel(&history, 20, 32_000);
+
+        assert_eq!(
+            texts(&context)[..3],
+            [
+                OMITTED,
+                (Role::Assistant, long.as_str()),
+                (Role::User, "bob: chat 10"),
+            ]
+        );
+        assert_eq!(context.reply_to, Id::new(50));
+        assert_eq!(
+            ids(&select_in_channel(&history, 0, 32_000).user_messages_newest_first()),
+            [50]
+        );
+    }
+
+    #[test]
+    fn split_off_thread_keeps_a_starter_without_its_question() {
+        let starter = answer_to_unknown(20, "the answer");
+        let thread = [message(21, ALICE, "next")];
+        for channel in [chatter(1, 5), Vec::new()] {
+            let context = build_from(ContextInput {
+                channel_newest_first: &channel,
+                max_surrounding_messages: 0,
+                ..input(&thread, Some(&starter))
+            })
+            .unwrap();
+
             assert_eq!(
-                texts(&build_in_channel(
-                    &history,
-                    max_surrounding_messages,
-                    max_chars
-                )),
-                [(Role::User, "bob: chat 3"), (Role::User, "alice: q2")]
+                texts(&context),
+                [
+                    OMITTED,
+                    (Role::Assistant, "the answer"),
+                    (Role::User, "alice: next"),
+                ]
             );
         }
+    }
+
+    #[test]
+    fn note_about_omitted_messages_counts_against_the_budget() {
+        let history = [
+            message(3, ALICE, "<@1000> q"),
+            answer_to_unknown(2, "answer"),
+        ];
+        let budget = chars(&[OMITTED.1, "answer", "alice: q"]);
+
+        assert_eq!(
+            texts(&build_in_channel(&history, 0, budget)),
+            [
+                OMITTED,
+                (Role::Assistant, "answer"),
+                (Role::User, "alice: q")
+            ]
+        );
+        assert_eq!(
+            texts(&build_in_channel(&history, 0, budget - 1)),
+            [(Role::User, "alice: q")]
+        );
+    }
+
+    #[test]
+    fn answer_over_the_budget_is_dropped_with_all_its_posts() {
+        let history = [
+            message(4, ALICE, "<@1000> q"),
+            message(3, BOT, "part 2"),
+            answer_to_unknown(2, "part 1"),
+        ];
+
+        assert_eq!(
+            texts(&build_in_channel(
+                &history,
+                0,
+                chars(&[OMITTED.1, "part 2", "alice: q"])
+            )),
+            [(Role::User, "alice: q")]
+        );
+    }
+
+    #[test]
+    fn answer_first_in_the_history_of_a_thread_is_not_sent() {
+        let history = [message(3, ALICE, "q"), answer_to_unknown(2, "answer")];
+
+        assert_eq!(texts(&build(&history, None)), [(Role::User, "alice: q")]);
     }
 
     #[test]
