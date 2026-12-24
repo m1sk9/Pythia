@@ -789,9 +789,11 @@ mod tests {
     use crate::llm::{ChatMessage, ReasoningEffort};
     use serde_json::{Value, json};
     use std::{
-        io::{BufRead as _, BufReader, Write as _},
+        io::{BufRead as _, BufReader, Read as _, Write as _},
         net::TcpListener,
+        sync::Mutex,
     };
+    use tracing::{Dispatch, subscriber::NoSubscriber};
 
     const MODEL: &str = "openai/gpt-4o-mini";
     const CHAT: RetryPolicy = RetryPolicy {
@@ -1446,6 +1448,48 @@ mod tests {
                 .unwrap_err();
 
             assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_retry_is_logged_with_its_cause_and_delay() {
+        let (mut log, writer) = std::io::pipe().unwrap();
+        // A lone dispatcher is only consulted on its own thread, so a parallel
+        // test reaching the log line first would turn it off for this one.
+        let _second = Dispatch::new(NoSubscriber::new());
+        let dispatch = Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(Mutex::new(writer))
+                .finish(),
+        );
+        let guard = tracing::dispatcher::set_default(&dispatch);
+
+        let result: Result<(), _> = with_retries(CHAT, "test request", |retries| async move {
+            let outcome = Outcome::Status {
+                status: 503,
+                retry_after: Some(Duration::ZERO),
+            };
+            Err((outcome, format!("failure {retries}")))
+        })
+        .await;
+
+        // Closes the pipe so that reading it ends.
+        drop((guard, dispatch));
+        let mut text = String::new();
+        log.read_to_string(&mut text).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(result, Err("failure 2".to_string()));
+        assert_eq!(lines.len(), 2, "{text}");
+        for (line, retry) in lines.iter().zip(1..) {
+            assert!(line.contains("WARN"), "{line}");
+            assert!(line.contains("retrying test request"), "{line}");
+            assert!(line.contains(&format!("failure {}", retry - 1)), "{line}");
+            assert!(line.contains("delay=0ns"), "{line}");
+            assert!(
+                line.contains(&format!("retry={retry} max_retries=2")),
+                "{line}"
+            );
         }
     }
 
