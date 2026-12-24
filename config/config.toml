@@ -21,7 +21,8 @@ system_prompt = "You are Pythia, a helpful assistant on Discord."
 # system_prompt_file = "/config/system_prompt.md"
 max_output_tokens = 4096
 timeout_secs = 120
-## Retries apply to 429 / 5xx / connection errors only.
+## For chat requests; retries apply to 429 / 5xx / connection errors only.
+## The model lookup at startup has its own fixed retries and timeout.
 max_retries = 2
 ## Reasoning effort: "max", "xhigh", "high", "medium", "low", "minimal", or "none".
 ## Unset leaves it to the model's default. Ignored (with a warning) when the
