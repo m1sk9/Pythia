@@ -81,7 +81,7 @@ struct Entry<'a> {
     without_question: bool,
     /// The message this one replies to and its [`reply_line`].
     reply: Option<(Id<MessageMarker>, String)>,
-    /// Whether this is a channel message that has nothing to do with the bot.
+    /// Whether this is a channel message outside the conversation with the bot.
     surrounding: bool,
 }
 
@@ -385,6 +385,14 @@ fn to_entries<'a>(input: &ContextInput<'a>) -> Vec<Entry<'a>> {
         .map(|message| (message.author.id, display_name(message)))
         .collect();
 
+    // An answer needs its question next to it even when that no longer
+    // addresses the bot, e.g. because the message it replied to was deleted.
+    let related: HashSet<Id<MessageMarker>> = chronological
+        .clone()
+        .filter(|message| message.author.id == bot_id)
+        .filter_map(|message| message.reference.as_ref()?.message_id)
+        .collect();
+
     let mut entries: Vec<Entry<'a>> = Vec::new();
     let mut last_post = None;
     // The message that the posts being read answer. A post without a
@@ -422,7 +430,8 @@ fn to_entries<'a>(input: &ContextInput<'a>) -> Vec<Entry<'a>> {
         }
         entry.surrounding = i < input.channel_newest_first.len()
             && message.author.id != bot_id
-            && !addresses_bot(message, bot_id);
+            && !addresses_bot(message, bot_id)
+            && !related.contains(&message.id);
         if entry.role == Role::User {
             user_messages.insert(message.id);
             if !entry.surrounding {
@@ -2359,6 +2368,27 @@ mod tests {
         assert_eq!(
             texts(&build_in_channel(&history, 1, 32_000))[3],
             (Role::User, "[in reply to your message: \"a1\"]\nalice: q2")
+        );
+    }
+
+    #[test]
+    fn question_the_bot_answered_is_kept_when_it_no_longer_addresses_the_bot() {
+        let q1 = message(1, ALICE, "<@1000> q1");
+        let a1 = replying_to(message(2, BOT, "a1"), &q1);
+        let mut q2 = replying_to(message(3, ALICE, "q2"), &a1);
+        q2.referenced_message = None;
+        let a2 = replying_to(message(4, BOT, "a2"), &q2);
+        let mut history = vec![message(50, ALICE, "<@1000> q3")];
+        history.extend(chatter(10, 20));
+        history.extend([a2, q2, q1]);
+
+        assert_eq!(
+            texts(&build_in_channel(&history, 20, 32_000))[..3],
+            [
+                (Role::User, "alice: q1"),
+                (Role::User, "alice: q2"),
+                (Role::Assistant, "a2"),
+            ]
         );
     }
 
