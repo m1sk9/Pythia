@@ -192,7 +192,7 @@ pub struct LlmConfig {
 pub struct ContextConfig {
     /// Messages fetched per turn from the channel or thread (Discord allows at most 100 per request).
     pub max_messages: u8,
-    /// Channel messages not addressed to Pythia sent per turn, newest first; 0 sends none.
+    /// Channel messages outside the conversation with Pythia sent per turn, newest first; 0 sends none.
     pub max_surrounding_messages: usize,
     /// Character budget for the whole context.
     pub max_chars: usize,
