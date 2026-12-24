@@ -180,7 +180,7 @@ pub struct LlmConfig {
     pub system_prompt: String,
     pub max_output_tokens: u32,
     pub timeout_secs: u64,
-    /// Retries apply to 429 / 5xx / connection errors only.
+    /// For chat requests; retries apply to 429 / 5xx / connection errors only.
     pub max_retries: u32,
     /// Left to the model when unset.
     pub reasoning_effort: Option<ReasoningEffort>,
