@@ -60,7 +60,7 @@ pub enum ContextError {
     NoUserMessage,
 }
 
-/// A user message, or an answer of the bot joined from its posts.
+/// A user message, or one post of an answer of the bot.
 struct Entry<'a> {
     role: Role,
     /// `"{display_name}: "` on user messages, after a [`reply_line`] if any;
@@ -69,10 +69,11 @@ struct Entry<'a> {
     content: String,
     /// `[image: …]` / `[attachment: …]` lines, rendered after the content.
     attachments: Vec<String>,
-    /// The first message of the entry.
     message: &'a Message,
-    /// The posts that make up the message or its last answer.
-    posts: Vec<Id<MessageMarker>>,
+    /// The length of the text without the [`reply_line`].
+    size: usize,
+    /// The previous post of the same answer.
+    continues: Option<Id<MessageMarker>>,
     /// The message this one replies to and its [`reply_line`].
     reply: Option<(Id<MessageMarker>, String)>,
     /// Whether this is a channel message that has nothing to do with the bot.
@@ -82,10 +83,9 @@ struct Entry<'a> {
 impl Entry<'_> {
     /// The line naming the message replied to, unless that is what comes
     /// right before this entry.
-    fn reply_line_after(&self, previous: Option<&Entry<'_>>) -> Option<&str> {
+    fn reply_line_after(&self, before: &RightBefore) -> Option<&str> {
         let (target, line) = self.reply.as_ref()?;
-        let follows_target = previous.is_some_and(|previous| previous.posts.contains(target));
-        (!follows_target).then_some(line.as_str())
+        (!before.posts.contains(target)).then_some(line.as_str())
     }
 
     /// The label and the content, followed by one line per attachment.
@@ -109,6 +109,40 @@ impl Entry<'_> {
                 .map(|line| line.chars().count())
                 .sum::<usize>()
             + lines.saturating_sub(1)
+    }
+}
+
+/// The message or answer that comes right before the next entry.
+#[derive(Default)]
+struct RightBefore {
+    role: Option<Role>,
+    /// The posts of the message or answer, oldest first.
+    posts: Vec<Id<MessageMarker>>,
+}
+
+impl RightBefore {
+    fn is_continued_by(&self, entry: &Entry<'_>) -> bool {
+        entry.continues.is_some() && entry.continues.as_ref() == self.posts.last()
+    }
+
+    /// What goes between this and `entry` when both are answers, which are
+    /// sent as one message: some providers reject two in a row.
+    fn separator(&self, entry: &Entry<'_>) -> Option<&'static str> {
+        (self.role == Some(Role::Assistant) && entry.role == Role::Assistant).then(|| {
+            if self.is_continued_by(entry) {
+                "\n"
+            } else {
+                "\n\n"
+            }
+        })
+    }
+
+    fn advance(&mut self, entry: &Entry<'_>) {
+        if !self.is_continued_by(entry) {
+            self.posts.clear();
+        }
+        self.posts.push(entry.message.id);
+        self.role = Some(entry.role);
     }
 }
 
@@ -333,8 +367,7 @@ impl<'a> Conversation<'a> {
     }
 }
 
-/// Every message that can be sent, oldest first, with the posts of an answer
-/// joined.
+/// Every message that can be sent, oldest first.
 fn to_entries<'a>(input: &ContextInput<'a>) -> Vec<Entry<'a>> {
     let bot_id = input.bot_id;
     let chronological = chronological(
@@ -347,24 +380,16 @@ fn to_entries<'a>(input: &ContextInput<'a>) -> Vec<Entry<'a>> {
         .map(|message| (message.author.id, display_name(message)))
         .collect();
 
-    // Posts are joined before any message is left out: afterwards, two
-    // answers with a dropped message between them would look like one.
     let mut entries: Vec<Entry<'a>> = Vec::new();
+    let mut last_post = None;
     for (i, message) in chronological.enumerate() {
         let Some(mut entry) = to_entry(message, bot_id, &speakers) else {
             continue;
         };
-        if let Some(last) = entries.last_mut()
-            && last.role == Role::Assistant
-            && entry.role == Role::Assistant
-        {
-            append_part(&mut last.content, &entry.content);
-            // Only the first part of an answer is posted as a reply.
-            if message.reference.is_some() {
-                last.posts.clear();
-            }
-            last.posts.push(message.id);
-            continue;
+        if entry.role == Role::Assistant {
+            // Only the first post of an answer is a reply.
+            entry.continues = last_post.filter(|_| message.reference.is_none());
+            last_post = Some(message.id);
         }
         if entry.role == Role::User
             && message.kind == MessageType::Reply
@@ -451,15 +476,20 @@ fn to_entry<'a>(
         return None;
     }
 
-    let entry = |role, label, content| Entry {
-        role,
-        label,
-        content,
-        attachments: Vec::new(),
-        message,
-        posts: vec![message.id],
-        reply: None,
-        surrounding: false,
+    let entry = |role, label, content, attachments| {
+        let mut entry = Entry {
+            role,
+            label,
+            content,
+            attachments,
+            message,
+            size: 0,
+            continues: None,
+            reply: None,
+            surrounding: false,
+        };
+        entry.size = entry.chars();
+        entry
     };
     if author.id == bot_id {
         if let Some((asker, prompt)) = asked_prompt(message) {
@@ -467,28 +497,28 @@ fn to_entry<'a>(
                 Role::User,
                 format!("{}: ", without_reply_marker(asker)),
                 without_reply_marker(prompt),
+                Vec::new(),
             ));
         }
         let text = without_footer(without_cut_note(&message.content));
-        return (!text.is_empty()).then(|| entry(Role::Assistant, String::new(), text.to_string()));
+        return (!text.is_empty())
+            .then(|| entry(Role::Assistant, String::new(), text.to_string(), Vec::new()));
     }
 
     let content = strip_mentions(&message.content, bot_id, &message.mentions, speakers);
     if content.is_empty() && message.attachments.is_empty() {
         return None;
     }
-    Some(Entry {
-        attachments: message
+    Some(entry(
+        Role::User,
+        format!("{}: ", without_reply_marker(display_name(message))),
+        without_reply_marker(&content),
+        message
             .attachments
             .iter()
             .map(attachment_placeholder)
             .collect(),
-        ..entry(
-            Role::User,
-            format!("{}: ", without_reply_marker(display_name(message))),
-            without_reply_marker(&content),
-        )
-    })
+    ))
 }
 
 /// The text line for an attachment, with the reason when its image is not sent.
@@ -507,48 +537,70 @@ fn attachment_line(attachment: &Attachment, outcome: Option<&ImageOutcome>) -> S
 /// stays, with its content cut if needed; its label and attachment lines are
 /// always kept. The result starts with a user message, since some providers
 /// reject a conversation that starts with the assistant.
-fn trim_to_budget(entries: Vec<Entry<'_>>, max_chars: usize) -> Vec<Entry<'_>> {
-    let mut sized: Vec<(usize, Entry<'_>)> = entries
-        .into_iter()
-        .map(|entry| (entry.chars(), entry))
-        .collect();
+fn trim_to_budget(mut entries: Vec<Entry<'_>>, max_chars: usize) -> Vec<Entry<'_>> {
     loop {
-        let first_user = sized
+        let first_user = entries
             .iter()
-            .position(|(_, entry)| entry.role == Role::User)
+            .position(|entry| entry.role == Role::User)
             .unwrap_or(0);
-        sized.drain(..first_user);
-
+        entries.drain(..first_user);
         // Counted anew each time: dropping an entry can add a reply line to
         // the one after it.
-        let mut previous = None;
-        let mut used = 0;
-        for (chars, entry) in &sized {
-            let line = entry.reply_line_after(previous).unwrap_or_default();
-            used += chars + line.chars().count();
-            previous = Some(entry);
-        }
-        if used <= max_chars || sized.len() <= 1 {
+        if used_chars(&entries) <= max_chars || entries.len() <= 1 {
             break;
         }
-        let oldest = sized
+        let oldest = entries
             .iter()
-            .position(|(_, entry)| entry.surrounding)
+            .position(|entry| entry.surrounding)
             .unwrap_or(0);
-        sized.remove(oldest);
+        entries.remove(oldest);
     }
-
-    let mut kept: Vec<Entry<'_>> = Vec::with_capacity(sized.len());
-    for (_, mut entry) in sized {
-        if let Some(line) = entry.reply_line_after(kept.last()).map(str::to_string) {
-            entry.label.insert_str(0, &line);
-        }
-        kept.push(entry);
-    }
+    let mut kept = join(entries);
     if let [newest] = kept.as_mut_slice() {
         cut_content(newest, max_chars);
     }
     kept
+}
+
+/// The length of all entries once [`join`]ed; a little more when a code block
+/// that was split is put back together.
+fn used_chars(entries: &[Entry<'_>]) -> usize {
+    let mut before = RightBefore::default();
+    let mut used = 0;
+    for entry in entries {
+        used += entry.size
+            + entry
+                .reply_line_after(&before)
+                .map_or(0, |line| line.chars().count())
+            + before.separator(entry).map_or(0, str::len);
+        before.advance(entry);
+    }
+    used
+}
+
+/// Adds the reply lines and merges answers that follow one another. Done after
+/// the selection, because both depend on what comes right before an entry.
+fn join(entries: Vec<Entry<'_>>) -> Vec<Entry<'_>> {
+    let mut before = RightBefore::default();
+    let mut joined: Vec<Entry<'_>> = Vec::with_capacity(entries.len());
+    for mut entry in entries {
+        if let Some(line) = entry.reply_line_after(&before).map(str::to_string) {
+            entry.label.insert_str(0, &line);
+        }
+        let separator = before.separator(&entry);
+        let continued = before.is_continued_by(&entry);
+        before.advance(&entry);
+        match (joined.last_mut(), separator) {
+            (Some(last), Some(_)) if continued => append_part(&mut last.content, &entry.content),
+            // Not `append_part`: it would turn two code blocks into one.
+            (Some(last), Some(separator)) => {
+                last.content.push_str(separator);
+                last.content.push_str(&entry.content);
+            }
+            _ => joined.push(entry),
+        }
+    }
+    joined
 }
 
 fn cut_content(entry: &mut Entry<'_>, max_chars: usize) {
@@ -2165,7 +2217,7 @@ mod tests {
     }
 
     #[test]
-    fn answers_with_a_message_left_out_in_between_stay_separate() {
+    fn answers_next_to_each_other_are_one_message_with_separate_code_blocks() {
         let first = message(1, ALICE, "<@1000> q1");
         let second = message(2, ALICE, "<@1000> q2");
         let first_answer = replying_to(message(3, BOT, "```rust\na\n```"), &first);
@@ -2189,8 +2241,10 @@ mod tests {
             assert_eq!(
                 texts(&context)[2..],
                 [
-                    (Role::Assistant, "```rust\na\n```\nmore on q1"),
-                    (Role::Assistant, "```rust\nb\n```\nmore on q2"),
+                    (
+                        Role::Assistant,
+                        "```rust\na\n```\nmore on q1\n\n```rust\nb\n```\nmore on q2"
+                    ),
                     (
                         Role::User,
                         "[in reply to your message: \"```rust a ```\"]\nalice: q3"
@@ -2198,5 +2252,27 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn split_answer_is_joined_when_the_message_between_its_posts_is_left_out() {
+        let question = message(1, ALICE, "<@1000> q1");
+        let answer = replying_to(message(2, BOT, "```rust\na\n```"), &question);
+        let history = [
+            message(5, ALICE, "<@1000> q2"),
+            message(4, BOT, "```rust\nb\n```"),
+            message(3, BOB, "chat"),
+            answer,
+            question,
+        ];
+
+        assert_eq!(
+            texts(&build_in_channel(&history, 0, 32_000)),
+            [
+                (Role::User, "alice: q1"),
+                (Role::Assistant, "```rust\na\nb\n```"),
+                (Role::User, "alice: q2"),
+            ]
+        );
     }
 }
