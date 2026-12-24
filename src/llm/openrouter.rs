@@ -14,7 +14,7 @@ use reqwest::{
     header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, RETRY_AFTER},
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, fmt::Display, future::Future, time::Duration};
 
 const CHAT_COMPLETIONS_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
 const MODELS_URL: &str = "https://openrouter.ai/api/v1/models";
@@ -29,6 +29,16 @@ const RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs
 /// `Retry-After` values above this fall back to [`RETRY_DELAYS`].
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 
+/// Limit for one attempt at the model list. Not `llm.timeout_secs`: that one is
+/// sized for long generations and would hold up startup once per attempt.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(15);
+/// Not `llm.max_retries`: a high value there would hold up startup, and 0 would
+/// let a single failure disable features until the next restart.
+const LOOKUP_RETRY_POLICY: RetryPolicy = RetryPolicy {
+    max_retries: RETRY_DELAYS.len() as u32,
+    billed: false,
+};
+
 /// Client for OpenRouter's chat-completions endpoint.
 // Not `Debug`: it holds the API key.
 pub struct OpenRouterClient {
@@ -41,7 +51,7 @@ pub struct OpenRouterClient {
 
 impl OpenRouterClient {
     /// Creates a client. `http` is expected to carry the request timeout
-    /// (`llm.timeout_secs`), so it is shared with [`fetch_capabilities`].
+    /// (`llm.timeout_secs`); [`fetch_capabilities`] sets its own.
     pub fn new(
         http: reqwest::Client,
         api_key: String,
@@ -64,20 +74,14 @@ impl OpenRouterClient {
         // `Bytes` so that a retry shares the body instead of copying it;
         // base64 images can make it tens of megabytes.
         let body = Bytes::from(request_body(&self.model, &self.system_prompt, request));
-        let mut retries = 0;
-        loop {
-            match self.send_once(body.clone(), retries).await {
-                Ok(response) => return Ok(response),
-                Err((outcome, error)) => match should_retry(&outcome, retries, self.max_retries) {
-                    Some(delay) => {
-                        tracing::warn!(%error, ?delay, "retrying chat request");
-                        tokio::time::sleep(delay).await;
-                        retries += 1;
-                    }
-                    None => return Err(error),
-                },
-            }
-        }
+        let policy = RetryPolicy {
+            max_retries: self.max_retries,
+            billed: true,
+        };
+        with_retries(policy, "chat request", |retries| {
+            self.send_once(body.clone(), retries)
+        })
+        .await
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
@@ -135,24 +139,104 @@ impl OpenRouterClient {
 }
 
 /// Looks up what `model` accepts (images, tools, reasoning) via OpenRouter's
-/// public model list.
+/// public model list, retrying transient failures.
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub async fn fetch_capabilities(
     http: &reqwest::Client,
     model: &str,
 ) -> anyhow::Result<ModelCapabilities> {
-    let body = http
-        .get(MODELS_URL)
+    fetch_capabilities_from(http, MODELS_URL, model).await
+}
+
+async fn fetch_capabilities_from(
+    http: &reqwest::Client,
+    url: &str,
+    model: &str,
+) -> anyhow::Result<ModelCapabilities> {
+    let body = with_retries(LOOKUP_RETRY_POLICY, "model capability lookup", |_| {
+        fetch_models_once(http, url, LOOKUP_TIMEOUT)
+    })
+    .await?;
+    // Parsed outside the retries: asking again would not change the list.
+    parse_capabilities(&body, model)
+}
+
+async fn fetch_models_once(
+    http: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
+) -> Result<Bytes, (Outcome, anyhow::Error)> {
+    let failure = |outcome, error: reqwest::Error, context: &'static str| {
+        (outcome, anyhow::Error::new(error).context(context))
+    };
+    let fetch_failed = "failed to fetch the OpenRouter model list";
+
+    let response = http
+        .get(url)
         .header("HTTP-Referer", REFERER)
         .header("X-Title", TITLE)
+        .timeout(timeout)
         .send()
         .await
-        .and_then(reqwest::Response::error_for_status)
-        .context("failed to fetch the OpenRouter model list")?
+        .map_err(|error| failure(transport_outcome(&error), error, fetch_failed))?;
+    let outcome = Outcome::Status {
+        status: response.status().as_u16(),
+        retry_after: retry_after(response.headers()),
+    };
+    response
+        .error_for_status()
+        .map_err(|error| failure(outcome, error, fetch_failed))?
         .bytes()
         .await
-        .context("failed to read the OpenRouter model list")?;
-    parse_capabilities(&body, model)
+        .map_err(|error| {
+            failure(
+                transport_outcome(&error),
+                error,
+                "failed to read the OpenRouter model list",
+            )
+        })
+}
+
+/// How often a request may be retried, and after which failures.
+#[derive(Debug, Clone, Copy)]
+struct RetryPolicy {
+    max_retries: u32,
+    /// Whether a request that reached the provider may have been billed, so
+    /// that repeating it could be billed twice.
+    billed: bool,
+}
+
+/// Repeats `send` until it succeeds or [`should_retry`] calls its failure final.
+/// `send` receives the number of retries already made.
+async fn with_retries<T, E, F, Fut>(
+    policy: RetryPolicy,
+    request: &'static str,
+    mut send: F,
+) -> Result<T, E>
+where
+    E: Display,
+    F: FnMut(u32) -> Fut,
+    Fut: Future<Output = Result<T, (Outcome, E)>>,
+{
+    let mut retries = 0;
+    loop {
+        let (outcome, error) = match send(retries).await {
+            Ok(value) => return Ok(value),
+            Err(failure) => failure,
+        };
+        let Some(delay) = should_retry(&outcome, retries, policy) else {
+            return Err(error);
+        };
+        retries += 1;
+        tracing::warn!(
+            error = format!("{error:#}"),
+            ?delay,
+            retry = retries,
+            max_retries = policy.max_retries,
+            "retrying {request}"
+        );
+        tokio::time::sleep(delay).await;
+    }
 }
 
 /// The result of one attempt, as far as the retry policy is concerned.
@@ -164,6 +248,8 @@ enum Outcome {
     },
     Connect,
     Timeout,
+    /// The connection broke after it was established.
+    Interrupted,
     Other,
 }
 
@@ -175,16 +261,18 @@ fn transport_outcome(error: &reqwest::Error) -> Outcome {
     // other send errors may follow a processed (and billed) request.
     } else if error.is_connect() {
         Outcome::Connect
-    } else {
+    } else if error.is_builder() || error.is_redirect() {
         Outcome::Other
+    } else {
+        Outcome::Interrupted
     }
 }
 
 /// Returns the delay before the next attempt, or `None` if the failure is final.
 ///
 /// `retries` is the number of retries already made.
-fn should_retry(outcome: &Outcome, retries: u32, max_retries: u32) -> Option<Duration> {
-    if retries >= max_retries {
+fn should_retry(outcome: &Outcome, retries: u32, policy: RetryPolicy) -> Option<Duration> {
+    if retries >= policy.max_retries {
         return None;
     }
     let fallback = RETRY_DELAYS[(retries as usize).min(RETRY_DELAYS.len() - 1)];
@@ -198,7 +286,12 @@ fn should_retry(outcome: &Outcome, retries: u32, max_retries: u32) -> Option<Dur
                 .unwrap_or(fallback),
         ),
         Outcome::Connect => Some(fallback),
-        Outcome::Status { .. } | Outcome::Timeout | Outcome::Other => None,
+        Outcome::Status { status: 408, .. } | Outcome::Timeout | Outcome::Interrupted
+            if !policy.billed =>
+        {
+            Some(fallback)
+        }
+        Outcome::Status { .. } | Outcome::Timeout | Outcome::Interrupted | Outcome::Other => None,
     }
 }
 
@@ -695,8 +788,16 @@ mod tests {
     use super::*;
     use crate::llm::{ChatMessage, ReasoningEffort};
     use serde_json::{Value, json};
+    use std::{
+        io::{BufRead as _, BufReader, Write as _},
+        net::TcpListener,
+    };
 
     const MODEL: &str = "openai/gpt-4o-mini";
+    const CHAT: RetryPolicy = RetryPolicy {
+        max_retries: 2,
+        billed: true,
+    };
 
     fn body_json(request: &ChatRequest) -> Value {
         serde_json::from_slice(&request_body(MODEL, "be helpful", request)).unwrap()
@@ -1198,33 +1299,174 @@ mod tests {
     #[test]
     fn rate_limit_retries_with_1s_then_3s_then_stops_at_the_limit() {
         assert_eq!(
-            should_retry(&status(429), 0, 2),
+            should_retry(&status(429), 0, CHAT),
             Some(Duration::from_secs(1))
         );
         assert_eq!(
-            should_retry(&status(429), 1, 2),
+            should_retry(&status(429), 1, CHAT),
             Some(Duration::from_secs(3))
         );
-        assert_eq!(should_retry(&status(429), 2, 2), None);
+        assert_eq!(should_retry(&status(429), 2, CHAT), None);
     }
 
     #[test]
     fn server_errors_and_connection_errors_are_retried() {
-        assert!(should_retry(&status(503), 0, 2).is_some());
-        assert!(should_retry(&Outcome::Connect, 0, 2).is_some());
+        assert!(should_retry(&status(503), 0, CHAT).is_some());
+        assert!(should_retry(&Outcome::Connect, 0, CHAT).is_some());
     }
 
     #[test]
-    fn client_errors_timeouts_and_other_failures_are_not_retried() {
+    fn chat_is_not_retried_after_client_errors_or_failures_that_may_have_been_billed() {
         for outcome in [
             status(400),
             status(402),
             status(408),
             Outcome::Timeout,
+            Outcome::Interrupted,
             Outcome::Other,
         ] {
-            assert_eq!(should_retry(&outcome, 0, 2), None, "{outcome:?}");
+            assert_eq!(should_retry(&outcome, 0, CHAT), None, "{outcome:?}");
         }
+    }
+
+    #[test]
+    fn capability_lookup_is_retried_twice_after_any_transient_failure() {
+        for outcome in [
+            status(408),
+            status(429),
+            status(503),
+            Outcome::Connect,
+            Outcome::Timeout,
+            Outcome::Interrupted,
+        ] {
+            let delays = [0, 1, 2].map(|n| should_retry(&outcome, n, LOOKUP_RETRY_POLICY));
+            assert_eq!(
+                delays,
+                [
+                    Some(Duration::from_secs(1)),
+                    Some(Duration::from_secs(3)),
+                    None
+                ],
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn capability_lookup_is_not_retried_after_a_lasting_failure() {
+        for outcome in [status(400), status(404), Outcome::Other] {
+            assert_eq!(
+                should_retry(&outcome, 0, LOOKUP_RETRY_POLICY),
+                None,
+                "{outcome:?}"
+            );
+        }
+    }
+
+    /// Answers one connection per response on a local port, then stops listening.
+    fn serve(responses: Vec<String>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for response in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = BufReader::new(stream.try_clone().unwrap()).lines();
+                while request.next().is_some_and(|line| !line.unwrap().is_empty()) {}
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        url
+    }
+
+    /// `Retry-After: 0` keeps the tests from waiting out the real delays.
+    fn http_response(status: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nRetry-After: 0\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn model_list(model: &str) -> String {
+        let list = json!({"data": [{"id": model, "supported_parameters": ["tools"]}]});
+        http_response("200 OK", &list.to_string())
+    }
+
+    fn local_client() -> reqwest::Client {
+        reqwest::Client::builder().no_proxy().build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn capabilities_are_found_when_the_last_retry_succeeds() {
+        let url = serve(vec![
+            http_response("503 Service Unavailable", ""),
+            http_response("429 Too Many Requests", ""),
+            model_list(MODEL),
+        ]);
+
+        let capabilities = fetch_capabilities_from(&local_client(), &url, MODEL)
+            .await
+            .unwrap();
+
+        assert!(capabilities.accepts_tools);
+    }
+
+    #[tokio::test]
+    async fn capability_lookup_gives_up_with_the_last_error_after_two_retries() {
+        let url = serve(vec![
+            http_response("503 Service Unavailable", ""),
+            http_response("503 Service Unavailable", ""),
+            http_response("502 Bad Gateway", ""),
+            model_list(MODEL),
+        ]);
+
+        let error = fetch_capabilities_from(&local_client(), &url, MODEL)
+            .await
+            .unwrap_err();
+
+        assert!(format!("{error:#}").contains("502"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn capability_lookup_does_not_ask_again_when_the_answer_is_final() {
+        for (first, expected) in [
+            (http_response("404 Not Found", ""), "404"),
+            (
+                http_response("200 OK", "{"),
+                "unexpected OpenRouter model list",
+            ),
+            (
+                model_list("other/model"),
+                "is not in the OpenRouter model list",
+            ),
+        ] {
+            let url = serve(vec![first, model_list(MODEL)]);
+
+            let error = fetch_capabilities_from(&local_client(), &url, MODEL)
+                .await
+                .unwrap_err();
+
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+    }
+
+    #[tokio::test]
+    async fn silent_server_is_a_timeout_and_a_cut_body_is_an_interruption() {
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent_url = format!("http://{}", silent.local_addr().unwrap());
+        let cut_url = serve(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{".to_string(),
+        ]);
+        let http = local_client();
+
+        let (timeout, _) = fetch_models_once(&http, &silent_url, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        let (cut, _) = fetch_models_once(&http, &cut_url, LOOKUP_TIMEOUT)
+            .await
+            .unwrap_err();
+
+        assert_eq!(timeout, Outcome::Timeout);
+        assert_eq!(cut, Outcome::Interrupted);
     }
 
     #[test]
@@ -1234,11 +1476,11 @@ mod tests {
             retry_after: Some(Duration::from_secs(seconds)),
         };
         assert_eq!(
-            should_retry(&with_retry_after(10), 0, 2),
+            should_retry(&with_retry_after(10), 0, CHAT),
             Some(Duration::from_secs(10))
         );
         assert_eq!(
-            should_retry(&with_retry_after(120), 0, 2),
+            should_retry(&with_retry_after(120), 0, CHAT),
             Some(Duration::from_secs(1))
         );
     }
