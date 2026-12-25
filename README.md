@@ -28,6 +28,7 @@ docker pull ghcr.io/m1sk9/pythia:v3.0.0
 ## Features
 
 - **Answers where you ask.** Start a message with a mention of Pythia in a channel, or reply to one of its messages, and it replies right there. A mention later in a message is left alone. It reads the recent channel messages every time, so it keeps no database and survives restarts.
+- **Focuses on the conversation with it.** From a channel, Pythia sends the messages addressed to it, the messages those reply to, its answers, and only the newest other messages (20 by default, `context.max_surrounding_messages`), so unrelated talk does not cost tokens or crowd out the conversation.
 - **Moves long conversations into a thread.** Run `/thread` in a channel and Pythia starts a thread from its latest answer. The conversation so far carries over, and you can keep talking there without mentioning it.
 - **Starts a new conversation in a thread.** Run `/thread` with the `prompt` option (up to 4096 characters) and Pythia opens a thread, shows your question there under your name, and answers it. The channel's messages are not carried over.
 - **Respects who may create threads.** `/thread` needs Create Public Threads from the person who runs it, and Send Messages in Threads as well with a prompt.
@@ -117,10 +118,10 @@ The image is built on distroless and is published for `linux/amd64` and `linux/a
 
 - **Empty `discord.allowed_guilds` refuses to start.** Pythia never answers in a server you did not list.
 - **`llm.model` is required.** Models differ widely in price, so there is no default.
-- **Bounded usage.** At most `limits.max_concurrent` answers are generated at once, each conversation is trimmed to `context.max_chars` characters (newest messages win), and each answer is capped at `llm.max_output_tokens` tokens and `response.max_parts` messages.
+- **Bounded usage.** At most `limits.max_concurrent` answers are generated at once, each conversation is trimmed to `context.max_chars` characters (in a channel, messages outside the conversation with Pythia go first; then the oldest go, and the message your question replies to goes last), and each answer is capped at `llm.max_output_tokens` tokens and `response.max_parts` messages.
 - **Images are opt-out.** Set `attachments.images = false` to send only text. Images are also disabled automatically when the model does not accept them.
 - **Images are bounded.** Attachments over `attachments.max_download_bytes` are never downloaded, every image is downscaled to `attachments.max_image_edge` px on the longest side, and anything whose base64 is still over `attachments.max_image_bytes` after that is left out with a note.
-- **Recent channel messages are sent to the model.** When Pythia answers in a channel, up to `context.max_messages` recent messages go along as context, including ones not addressed to it.
+- **Recent channel messages are sent to the model.** When Pythia answers in a channel, the conversation with it among the last `context.max_messages` messages goes along as context, together with up to `context.max_surrounding_messages` (20 by default) of the newest other messages. Set the latter to `0` to send none of those. The conversation includes any message that someone replied to when asking Pythia, whoever wrote it. As before, only images on the newest `attachments.recent_messages` of the user messages sent go along. A message that is replied to but not sent is quoted (up to 200 characters). A thread started from an answer with `/thread` carries over the channel's messages by the same rule; messages inside a thread are all sent.
 - **Other bots are ignored**, as are locked threads and system messages.
 
 ## Not supported

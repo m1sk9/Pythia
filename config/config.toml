@@ -36,7 +36,14 @@ max_retries = 2
 [context]
 ## Messages fetched per turn from the channel or thread (Discord allows at most 100 per request).
 max_messages = 100
-## Character budget for the whole context; newest messages win.
+## Channel messages outside the conversation with Pythia are sent as background:
+## at most this many, the newest before the question. 0 sends none. Messages
+## addressed to Pythia, the messages they reply to, and Pythia's answers belong
+## to the conversation. Messages inside a thread are not limited by this.
+max_surrounding_messages = 20
+## Character budget for the whole context. When it is exceeded, those
+## surrounding messages are dropped first, then the conversation, oldest first;
+## in a channel, the message that the question replies to goes last.
 max_chars = 32000
 
 [response]
