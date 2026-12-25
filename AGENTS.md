@@ -16,7 +16,7 @@ cargo fmt --all -- --check                     # Check formatting
 cargo clippy --all-targets --all-features      # Lint
 CONFIG_FILE_PATH=config/config.toml cargo run  # Run (tokens from the environment or .env)
 docker build -t pythia:local .                 # Build the release image (cargo-chef → distroless)
-docker compose up -d                           # Run ghcr.io/m1sk9/pythia:v3 with ./config/config.toml
+docker compose up -d                           # Run ghcr.io/m1sk9/pythia:v4 with ./config/config.toml
 ```
 
 Coverage (CI uploads it to Codecov) needs nightly, because `rust-toolchain.toml` pins stable: `cargo +nightly llvm-cov --all-features --workspace` (requires `cargo-llvm-cov` and `llvm-tools-preview`).

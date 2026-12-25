@@ -1,6 +1,6 @@
 services:
   app:
-    image: ghcr.io/m1sk9/pythia:v3
+    image: ghcr.io/m1sk9/pythia:v4
     env_file:
       - .env
     environment:
