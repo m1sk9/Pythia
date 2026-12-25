@@ -16,11 +16,11 @@ A Discord bot that bridges your server and LLM APIs.
 # Latest Release
 docker pull ghcr.io/m1sk9/pythia:latest
 
-# Minor Release (v3~)
-docker pull ghcr.io/m1sk9/pythia:v3
+# Major Version
+docker pull ghcr.io/m1sk9/pythia:v4
 
-# Specific Release (v3~)
-docker pull ghcr.io/m1sk9/pythia:v3.0.0
+# Specific Release
+docker pull ghcr.io/m1sk9/pythia:v4.0.0
 ```
 
 [_API Support: requires Discord API v10_](https://discord.com/developers/docs/reference#api-versioning)
@@ -44,7 +44,7 @@ Answers longer than Discord's 2000-character limit are split into several messag
 
 ## Todo
 
-Planned for v3.x:
+Planned features:
 
 - [ ] Server-wide knowledge through a server overview and read-only tools ([#309](https://github.com/m1sk9/Pythia/issues/309))
 - [x] Web search and web fetch through OpenRouter server tools ([#317](https://github.com/m1sk9/Pythia/issues/317))
@@ -96,7 +96,7 @@ Docker Compose is the recommended way to run Pythia. If you use an orchestrator 
 ```yaml
 services:
   app:
-    image: ghcr.io/m1sk9/pythia:v3
+    image: ghcr.io/m1sk9/pythia:v4
     env_file:
       - .env
     environment:
