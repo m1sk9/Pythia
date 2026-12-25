@@ -4,7 +4,7 @@ This file provides guidance to coding agents when working with code in this repo
 
 ## Project Overview
 
-Pythia is a Discord bot that bridges a server and LLM APIs: it answers in the channel or thread where it is addressed, and keeps no state beyond what Discord holds. v3 is a rewrite on twilight and Tokio (Rust edition 2024, MSRV 1.89). A message that starts with a mention of the bot, or replies to it, in an allowed guild's channel is answered there, `/thread` moves the conversation into a thread where it continues without mentions (or, with a prompt, starts a new one there), recent image attachments are sent to vision models as Base64 image parts, and OpenRouter server tools (web search, web fetch, datetime) can be enabled so that answers cite their sources. It is shipped as a distroless Docker image (`ghcr.io/m1sk9/pythia`).
+Pythia is a Discord bot that bridges a server and LLM APIs: it answers in the channel or thread where it is addressed, and keeps no state beyond what Discord holds. It is built on twilight and Tokio (Rust edition 2024, MSRV 1.89). A message that starts with a mention of the bot, or replies to it, in an allowed guild's channel is answered there, `/thread` moves the conversation into a thread where it continues without mentions (or, with a prompt, starts a new one there), recent image attachments are sent to vision models as Base64 image parts, and OpenRouter server tools (web search, web fetch, datetime) can be enabled so that answers cite their sources. It is shipped as a distroless Docker image (`ghcr.io/m1sk9/pythia`).
 
 ## Common Commands
 

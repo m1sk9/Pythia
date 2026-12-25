@@ -44,7 +44,7 @@ Answers longer than Discord's 2000-character limit are split into several messag
 
 ## Todo
 
-Planned for v3.x:
+Planned features:
 
 - [ ] Server-wide knowledge through a server overview and read-only tools ([#309](https://github.com/m1sk9/Pythia/issues/309))
 - [x] Web search and web fetch through OpenRouter server tools ([#317](https://github.com/m1sk9/Pythia/issues/317))
