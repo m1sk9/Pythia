@@ -4,7 +4,9 @@ A Guide to Pythia's Security Policy.
 
 ## Supported Versions
 
-Only the latest version of v3 is supported. Vulnerabilities are fixed only in updates to the latest version and **not backported to older versions**.
+Only the latest version of v4 is supported. Vulnerabilities are fixed only in updates to the latest version and **not backported to older versions**.
+
+v3 is no longer supported and will not receive any fixes, including security fixes. Please update to v4.
 
 v2 and earlier (released as ichiyoAI under the Approvers organization) are **deprecated**. They may still work, but they are no longer under the control of [@m1sk9](https://github.com/m1sk9) and will not receive any security fixes. Use them at your own risk.
 
