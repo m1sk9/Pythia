@@ -1,5 +1,46 @@
 # Changelog
 
+## [4.0.0](https://github.com/m1sk9/Pythia/compare/v3.2.3...v4.0.0) (2026-12-25)
+
+
+### ⚠ BREAKING CHANGES
+
+* Mentioning Pythia in a channel no longer creates a thread; run `/thread` to continue in one. A mention that is not at the start of the message is ignored. A reply to one of Pythia's messages in a channel is now answered without a mention. Recent channel messages are now sent to OpenRouter and billed as input, including up to 20 that are not addressed to Pythia; set `context.max_surrounding_messages` to change that number, or to `0` to leave them out. `/thread` needs the `applications.commands` scope, which Discord includes with the `bot` scope by default. The bot also needs the Embed Links permission, for `/thread` with a prompt and for error messages.
+
+### Features
+
+* Answer in the channel and move conversations to a thread with /thread ([#383](https://github.com/m1sk9/Pythia/issues/383)) ([a55f7d4](https://github.com/m1sk9/Pythia/commit/a55f7d417f4459f90a5c9e76651cbb0e7a965638))
+* Focus the context from a channel on the conversation with Pythia ([#387](https://github.com/m1sk9/Pythia/issues/387)) ([be4d5e5](https://github.com/m1sk9/Pythia/commit/be4d5e506727261e7f7b6b4137d72a641107dd6d))
+
+
+### Bug Fixes
+
+* **deps:** migrate to twilight 0.18 ([#384](https://github.com/m1sk9/Pythia/issues/384)) ([f718ee9](https://github.com/m1sk9/Pythia/commit/f718ee90eacc98085ac9a9785eb54194a7b31ae6))
+* **deps:** update rustls to 0.23.46 ([#386](https://github.com/m1sk9/Pythia/issues/386)) ([569ed77](https://github.com/m1sk9/Pythia/commit/569ed773f3ed32730cbad6c0ab1346d9cc6a8a0f))
+* Retry the model capability lookup at startup instead of disabling features until restart ([#388](https://github.com/m1sk9/Pythia/issues/388)) ([82e59c3](https://github.com/m1sk9/Pythia/commit/82e59c3ceb9f19558cebcef37bce3ddc57b24a2b)), refs [#342](https://github.com/m1sk9/Pythia/issues/342)
+
+
+### Miscellaneous
+
+* **deps:** update rust crate anyhow to v1.0.105 ([#377](https://github.com/m1sk9/Pythia/issues/377)) ([b798c5f](https://github.com/m1sk9/Pythia/commit/b798c5f2bbc8cb8f49a0073088720aae76bf65e2))
+* **deps:** update rust crate bytes to v1.12.2 ([#375](https://github.com/m1sk9/Pythia/issues/375)) ([f05b5f5](https://github.com/m1sk9/Pythia/commit/f05b5f5fc517ff9561ba02ee9b96d56987ae9f7e))
+* **deps:** update rust crate jiff to v0.2.39 ([#364](https://github.com/m1sk9/Pythia/issues/364)) ([4cc9ce0](https://github.com/m1sk9/Pythia/commit/4cc9ce0e8cca6e56dabc52f3d12b955294bbb4bf))
+* **deps:** update rust crate jiff to v0.2.40 ([#368](https://github.com/m1sk9/Pythia/issues/368)) ([46931fd](https://github.com/m1sk9/Pythia/commit/46931fd33f783b034f37868e7cbca5e1529eb14e))
+* **deps:** update rust crate jiff to v0.2.41 ([#369](https://github.com/m1sk9/Pythia/issues/369)) ([51ce880](https://github.com/m1sk9/Pythia/commit/51ce880073cabec7a9614f63d846166ddf53459e))
+* **deps:** update rust crate jiff to v0.2.42 ([#370](https://github.com/m1sk9/Pythia/issues/370)) ([802f23e](https://github.com/m1sk9/Pythia/commit/802f23e346e36de7b08f9d027bc8e23214af7ce9))
+* **deps:** update rust crate jiff to v0.2.43 ([#371](https://github.com/m1sk9/Pythia/issues/371)) ([9916f22](https://github.com/m1sk9/Pythia/commit/9916f22e2b02fc4d2f38acaedb17e3e02ac6543b))
+* **deps:** update rust crate jiff to v0.2.44 ([#372](https://github.com/m1sk9/Pythia/issues/372)) ([d72a3ee](https://github.com/m1sk9/Pythia/commit/d72a3ee98cb3d5fdc5318ef03bab5ed38e278baa))
+* **deps:** update rust crate jiff to v0.2.45 ([#373](https://github.com/m1sk9/Pythia/issues/373)) ([1d8ea9e](https://github.com/m1sk9/Pythia/commit/1d8ea9e5d053b474519fe7d0e833fad6bb5d2875))
+* **deps:** update rust crate jiff to v0.2.46 ([#374](https://github.com/m1sk9/Pythia/issues/374)) ([950227c](https://github.com/m1sk9/Pythia/commit/950227c9b4712d6964ef5c22c0ce0f2936e4f25c))
+* **deps:** update rust crate serde to v1.0.230 ([#380](https://github.com/m1sk9/Pythia/issues/380)) ([61050e9](https://github.com/m1sk9/Pythia/commit/61050e96c1492aa50ebf5807d0515009c99c5d40))
+* **deps:** update rust crate serde_json to v1.0.157 ([#379](https://github.com/m1sk9/Pythia/issues/379)) ([b7ce6ac](https://github.com/m1sk9/Pythia/commit/b7ce6ace6ca83ebaae43e7cea5c2b53de9ab2bd9))
+* **deps:** update rust crate tokio to v1.54.2 ([#381](https://github.com/m1sk9/Pythia/issues/381)) ([69d1f05](https://github.com/m1sk9/Pythia/commit/69d1f05ed3f676693fd726b270dbcae71e0bc7e3))
+* **deps:** update rust crate toml to v1.2.0 ([#366](https://github.com/m1sk9/Pythia/issues/366)) ([3c5dde1](https://github.com/m1sk9/Pythia/commit/3c5dde1ac3c2ee8f9cdbc00220f8affcda334ad0))
+* **deps:** update rust crate toml to v1.2.1 ([#367](https://github.com/m1sk9/Pythia/issues/367)) ([6d8b104](https://github.com/m1sk9/Pythia/commit/6d8b10451be8e70b4c3e12bf20d6732970f222bb))
+* **deps:** update rust crate toml to v1.2.2 ([#376](https://github.com/m1sk9/Pythia/issues/376)) ([7eb2084](https://github.com/m1sk9/Pythia/commit/7eb20845bd4ea0f2e232d17f998ad19f282e927d))
+* **deps:** update rust crate toml to v1.2.3 ([#378](https://github.com/m1sk9/Pythia/issues/378)) ([e514e07](https://github.com/m1sk9/Pythia/commit/e514e07d849fd1a1b6e3c0bcb5454cf318208d63))
+* **deps:** update tokio-tracing monorepo ([#382](https://github.com/m1sk9/Pythia/issues/382)) ([3ac8084](https://github.com/m1sk9/Pythia/commit/3ac80843771a1add9dc29f4f690ba7f202986f8a))
+
 ## [3.2.3](https://github.com/m1sk9/Pythia/compare/v3.2.2...v3.2.3) (2026-11-01)
 
 
