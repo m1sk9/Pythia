@@ -1,5 +1,16 @@
 # Changelog
 
+## [4.0.1](https://github.com/m1sk9/Pythia/compare/v4.0.0...v4.0.1) (2026-12-31)
+
+
+### Miscellaneous
+
+* **deps:** update codecov/codecov-action action to v7.2.0 ([#398](https://github.com/m1sk9/Pythia/issues/398)) ([b958401](https://github.com/m1sk9/Pythia/commit/b958401b2b6cadb3fa12ec3eca19f2c8600f1ad2))
+* **deps:** update rust crate thiserror to v2.0.22 ([#395](https://github.com/m1sk9/Pythia/issues/395)) ([8c1946f](https://github.com/m1sk9/Pythia/commit/8c1946f7c0db52a3d57191c12f798f0ed512107f))
+* **deps:** update rust crate thiserror to v2.0.23 ([#396](https://github.com/m1sk9/Pythia/issues/396)) ([e1889f0](https://github.com/m1sk9/Pythia/commit/e1889f0d1c3c64c00e327985d888cec7d3ca7e2a))
+* **deps:** update rust crate thiserror to v2.0.24 ([#397](https://github.com/m1sk9/Pythia/issues/397)) ([e30748f](https://github.com/m1sk9/Pythia/commit/e30748fb10a98632dedb1dccca585b0a4b2f3fa7))
+* **deps:** update rust crate tokio to v1.55.0 ([#393](https://github.com/m1sk9/Pythia/issues/393)) ([a9b031a](https://github.com/m1sk9/Pythia/commit/a9b031ad684a2a7c94a86c88071bd3a7e9ed9ed5))
+
 ## [4.0.0](https://github.com/m1sk9/Pythia/compare/v3.2.3...v4.0.0) (2026-12-25)
 
 
